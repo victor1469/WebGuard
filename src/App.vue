@@ -1,6 +1,9 @@
 
+
 <script setup>
 import { computed, ref } from 'vue'
+
+const API_BASE = 'https://webguard-api.nanjiang958.workers.dev'
 
 const activeNav = ref('总览')
 const showAddModal = ref(false)
@@ -17,56 +20,115 @@ const navItems = [
   { name: '系统设置', icon: '⚙' }
 ]
 
-const monitors = ref([
-  {
-    name: 'WebGuard 官方站点',
-    url: 'https://webguard.example.com',
-    status: '正常',
-    latency: '126 ms',
-    uptime: '99.98%'
-  },
-  {
-    name: '业务 API 服务',
-    url: 'https://api.example.com',
-    status: '正常',
-    latency: '84 ms',
-    uptime: '99.95%'
-  },
-  {
-    name: '用户管理服务',
-    url: 'https://user.example.com',
-    status: '待接入',
-    latency: '--',
-    uptime: '--'
-  }
-])
-
-const events = [
-  {
-    type: 'success',
-    title: '监测任务运行正常',
-    detail: '示例记录 · 网站可用性检查',
-    time: '10:42:16'
-  },
-  {
-    type: 'warning',
-    title: '响应时间有所波动',
-    detail: '示例记录 · API 响应时间',
-    time: '09:35:08'
-  },
-  {
-    type: 'success',
-    title: 'SSL 证书检查完成',
-    detail: '示例记录 · 证书状态检查',
-    time: '08:20:31'
-  }
-]
+// 不再使用虚构网站和虚构检测数据
+const monitors = ref([])
+const events = ref([])
 
 const onlineCount = computed(
   () => monitors.value.filter(item => item.status === '正常').length
 )
 
-function addMonitor() {
+const failedCount = computed(
+  () => monitors.value.filter(item => item.status === '异常').length
+)
+
+const averageLatency = computed(() => {
+  const values = monitors.value
+    .filter(item => item.status === '正常' && typeof item.latencyMs === 'number')
+    .map(item => item.latencyMs)
+
+  if (!values.length) return '--'
+
+  return Math.round(
+    values.reduce((sum, value) => sum + value, 0) / values.length
+  )
+})
+
+function addEvent(type, title, detail) {
+  events.value.unshift({
+    type,
+    title,
+    detail,
+    time: new Date().toLocaleTimeString('zh-CN', {
+      hour12: false
+    })
+  })
+
+  events.value = events.value.slice(0, 10)
+}
+
+// 调用 Cloudflare Worker，检测目标网站
+async function checkMonitor(item) {
+  item.checking = true
+  item.status = '检测中'
+
+  try {
+    const response = await fetch(`${API_BASE}/api/check`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        url: item.url
+      })
+    })
+
+    const data = await response.json()
+
+    if (!response.ok || !data.success) {
+      throw new Error(data.error || `API 请求失败：${response.status}`)
+    }
+
+    item.status = data.available ? '正常' : '异常'
+    item.latencyMs = typeof data.latencyMs === 'number'
+      ? data.latencyMs
+      : null
+    item.latency = item.latencyMs === null
+      ? '--'
+      : `${item.latencyMs} ms`
+    item.statusCode = data.statusCode ?? '--'
+    item.lastChecked = data.checkedAt || new Date().toISOString()
+    item.error = data.error || ''
+
+    if (data.available) {
+      addEvent(
+        'success',
+        '网站检测正常',
+        `${item.name} · HTTP ${item.statusCode} · ${item.latency}`
+      )
+    } else {
+      addEvent(
+        'warning',
+        '网站无法正常访问',
+        `${item.name} · ${item.error || `HTTP ${item.statusCode}`}`
+      )
+    }
+
+    notice.value = data.available
+      ? `${item.name} 检测完成，网站运行正常。`
+      : `${item.name} 检测完成，网站当前无法正常访问。`
+
+  } catch (error) {
+    item.status = '异常'
+    item.latency = '--'
+    item.latencyMs = null
+    item.error = error.message
+
+    addEvent(
+      'warning',
+      '检测请求失败',
+      `${item.name} · ${error.message}`
+    )
+
+    notice.value = `检测失败：${error.message}`
+
+  } finally {
+    item.checking = false
+  }
+}
+
+// 添加目标后立即进行首次检测
+async function addMonitor() {
   const url = newUrl.value.trim()
   const name = newName.value.trim()
 
@@ -75,8 +137,11 @@ function addMonitor() {
     return
   }
 
+  let parsed
+
   try {
-    const parsed = new URL(url)
+    parsed = new URL(url)
+
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       notice.value = '网址必须使用 HTTP 或 HTTPS'
       return
@@ -86,22 +151,39 @@ function addMonitor() {
     return
   }
 
-  monitors.value.push({
+  const normalizedUrl = parsed.toString()
+
+  if (monitors.value.some(item => item.url === normalizedUrl)) {
+    notice.value = '这个网站已经添加过了'
+    return
+  }
+
+  const item = {
     name,
-    url,
-    status: '待接入',
+    url: normalizedUrl,
+    status: '待检测',
     latency: '--',
-    uptime: '--'
-  })
+    latencyMs: null,
+    statusCode: '--',
+    uptime: '--',
+    checking: false,
+    error: ''
+  }
+
+  monitors.value.unshift(item)
 
   newName.value = ''
   newUrl.value = ''
-  notice.value = '已添加到演示列表，真实监测功能将在后续版本接入'
   showAddModal.value = false
+
+  notice.value = `已添加 ${name}，正在进行首次检测……`
+
+  await checkMonitor(item)
 }
 
 function selectNav(name) {
   activeNav.value = name
+
   if (name !== '总览') {
     notice.value = `${name}模块将在后续版本逐步开放`
   } else {
@@ -109,6 +191,7 @@ function selectNav(name) {
   }
 }
 </script>
+
 
 <template>
   <div class="app-shell">
@@ -198,7 +281,7 @@ function selectNav(name) {
               <span class="stat-icon green">✓</span>
             </div>
             <div class="stat-number">{{ onlineCount }}</div>
-            <div class="stat-foot">示例状态，并非实时检测</div>
+            <div class="stat-foot">当前实时检测正常的网站数量</div>
           </article>
 
           <article class="stat-card">
@@ -206,16 +289,18 @@ function selectNav(name) {
               <span>平均响应时间</span>
               <span class="stat-icon purple">◷</span>
             </div>
-            <div class="stat-number">105<span class="unit">ms</span></div>
+            <div class="stat-number">
+              {{ averageLatency }}<span v-if="averageLatency !== '--'" class="unit">ms</span>
+            </div>
             <div class="stat-foot">示例统计数据</div>
           </article>
 
           <article class="stat-card">
             <div class="stat-top">
-              <span>平均可用率</span>
+              <span>异常目标</span>
               <span class="stat-icon orange">↗</span>
             </div>
-            <div class="stat-number">99.96<span class="unit">%</span></div>
+            <div class="stat-number">{{ failedCount }}</div>
             <div class="stat-foot">示例统计数据</div>
           </article>
         </section>
@@ -240,6 +325,7 @@ function selectNav(name) {
                     <th>状态</th>
                     <th>响应时间</th>
                     <th>可用率</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -259,6 +345,20 @@ function selectNav(name) {
                     </td>
                     <td class="numeric">{{ item.latency }}</td>
                     <td class="numeric">{{ item.uptime }}</td>
+                    <td>
+                      <button
+                        class="text-button"
+                        :disabled="item.checking"
+                        @click="checkMonitor(item)"
+                      >
+                        {{ item.checking ? '检测中...' : '重新检测' }}
+                      </button>
+                    </td>
+                  </tr>
+                  <tr v-if="monitors.length === 0">
+                    <td colspan="5" style="text-align: center; color: #9ba5b4; padding: 30px;">
+                      暂无监测目标，请点击右上角添加监测目标
+                    </td>
                   </tr>
                 </tbody>
               </table>
@@ -266,7 +366,7 @@ function selectNav(name) {
 
             <div class="panel-note">
               <span>ⓘ</span>
-              当前为演示数据，尚未执行真实网络探测。
+              网站状态由 WebGuard API 实时检测；目前尚未保存历史记录。
             </div>
           </article>
 
@@ -276,7 +376,7 @@ function selectNav(name) {
                 <h2>近期事件</h2>
                 <p>系统运行动态示例</p>
               </div>
-              <span class="event-total">3 条</span>
+              <span class="event-total">{{ events.length }} 条</span>
             </div>
 
             <div class="event-list">
@@ -368,7 +468,7 @@ function selectNav(name) {
             placeholder="https://example.com"
           />
 
-          <p class="form-hint">请填写公开的 HTTP 或 HTTPS 地址。当前仅登记，不会发起网络探测。</p>
+          <p class="form-hint">请填写公开的 HTTP 或 HTTPS 地址。添加后将立即发起首次检测。</p>
           <div class="modal-actions">
             <button type="button" class="secondary-button" @click="showAddModal = false">
               取消
