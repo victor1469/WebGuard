@@ -1,15 +1,20 @@
 
-
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 
 const API_BASE = 'https://webguard-api.nanjiang958.workers.dev'
 
 const activeNav = ref('总览')
 const showAddModal = ref(false)
+const showHistoryModal = ref(false)
 const newUrl = ref('')
 const newName = ref('')
 const notice = ref('')
+const loading = ref(false)
+const monitors = ref([])
+const historyRecords = ref([])
+const selectedMonitor = ref(null)
+const busyIds = ref([])
 
 const navItems = [
   { name: '总览', icon: '▦' },
@@ -20,178 +25,240 @@ const navItems = [
   { name: '系统设置', icon: '⚙' }
 ]
 
-// 不再使用虚构网站和虚构检测数据
-const monitors = ref([])
-const events = ref([])
-
 const onlineCount = computed(
   () => monitors.value.filter(item => item.status === '正常').length
 )
 
-const failedCount = computed(
-  () => monitors.value.filter(item => item.status === '异常').length
-)
-
 const averageLatency = computed(() => {
   const values = monitors.value
-    .filter(item => item.status === '正常' && typeof item.latencyMs === 'number')
-    .map(item => item.latencyMs)
+    .map(item => Number(item.latencyMs))
+    .filter(value => Number.isFinite(value) && value >= 0)
 
   if (!values.length) return '--'
-
-  return Math.round(
-    values.reduce((sum, value) => sum + value, 0) / values.length
-  )
+  return Math.round(values.reduce((a, b) => a + b, 0) / values.length)
 })
 
-function addEvent(type, title, detail) {
-  events.value.unshift({
-    type,
-    title,
-    detail,
-    time: new Date().toLocaleTimeString('zh-CN', {
-      hour12: false
-    })
-  })
+const events = computed(() => {
+  return [...monitors.value]
+    .filter(item => item.lastCheckedAt)
+    .sort((a, b) => new Date(b.lastCheckedAt) - new Date(a.lastCheckedAt))
+    .slice(0, 5)
+    .map(item => ({
+      type: item.status === '正常' ? 'success' : 'warning',
+      title: item.status === '正常' ? '网站检测正常' : '网站检测异常',
+      detail: `${item.name} · ${item.url}`,
+      time: formatTime(item.lastCheckedAt)
+    }))
+})
 
-  events.value = events.value.slice(0, 10)
-}
-
-// 调用 Cloudflare Worker，检测目标网站
-async function checkMonitor(item) {
-  item.checking = true
-  item.status = '检测中'
-
-  try {
-    const response = await fetch(`${API_BASE}/api/check`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        url: item.url
-      })
-    })
-
-    const data = await response.json()
-
-    if (!response.ok || !data.success) {
-      throw new Error(data.error || `API 请求失败：${response.status}`)
-    }
-
-    item.status = data.available ? '正常' : '异常'
-    item.latencyMs = typeof data.latencyMs === 'number'
-      ? data.latencyMs
-      : null
-    item.latency = item.latencyMs === null
-      ? '--'
-      : `${item.latencyMs} ms`
-    item.statusCode = data.statusCode ?? '--'
-    item.lastChecked = data.checkedAt || new Date().toISOString()
-    item.error = data.error || ''
-
-    if (data.available) {
-      addEvent(
-        'success',
-        '网站检测正常',
-        `${item.name} · HTTP ${item.statusCode} · ${item.latency}`
-      )
-    } else {
-      addEvent(
-        'warning',
-        '网站无法正常访问',
-        `${item.name} · ${item.error || `HTTP ${item.statusCode}`}`
-      )
-    }
-
-    notice.value = data.available
-      ? `${item.name} 检测完成，网站运行正常。`
-      : `${item.name} 检测完成，网站当前无法正常访问。`
-
-  } catch (error) {
-    item.status = '异常'
-    item.latency = '--'
-    item.latencyMs = null
-    item.error = error.message
-
-    addEvent(
-      'warning',
-      '检测请求失败',
-      `${item.name} · ${error.message}`
-    )
-
-    notice.value = `检测失败：${error.message}`
-
-  } finally {
-    item.checking = false
+function formatMonitor(item) {
+  return {
+    ...item,
+    status: item.status === '正常' ? '正常' :
+      item.status === '异常' ? '异常' : '待检测',
+    latency: item.latencyMs == null ? '--' : `${item.latencyMs} ms`,
+    uptime: '--'
   }
 }
 
-// 添加目标后立即进行首次检测
-async function addMonitor() {
-  const url = newUrl.value.trim()
-  const name = newName.value.trim()
+function formatTime(value) {
+  if (!value) return '--'
+  return new Date(value).toLocaleString('zh-CN', {
+    hour12: false
+  })
+}
 
-  if (!url || !name) {
+function formatShortTime(value) {
+  if (!value) return '--'
+  return new Date(value).toLocaleTimeString('zh-CN', {
+    hour12: false
+  })
+}
+
+async function apiRequest(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers
+    }
+  })
+
+  let data
+  try {
+    data = await response.json()
+  } catch {
+    throw new Error(`服务器返回了无法解析的数据（HTTP ${response.status}）`)
+  }
+
+  if (!response.ok || data.success === false) {
+    throw new Error(data.error || data.message || `请求失败：HTTP ${response.status}`)
+  }
+
+  return data
+}
+
+async function loadMonitors(showMessage = false) {
+  loading.value = true
+
+  try {
+    const data = await apiRequest('/api/monitors')
+    monitors.value = (data.monitors || []).map(formatMonitor)
+
+    if (showMessage) {
+      notice.value = `已从数据库加载 ${monitors.value.length} 个监测目标`
+    }
+  } catch (error) {
+    notice.value = `读取监测列表失败：${error.message}`
+  } finally {
+    loading.value = false
+  }
+}
+
+async function addMonitor() {
+  const name = newName.value.trim()
+  let url = newUrl.value.trim()
+
+  if (!name || !url) {
     notice.value = '请填写网站名称和网址'
     return
   }
 
-  let parsed
-
   try {
-    parsed = new URL(url)
+    const parsed = new URL(url)
 
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       notice.value = '网址必须使用 HTTP 或 HTTPS'
       return
     }
+
+    url = parsed.href
   } catch {
-    notice.value = '请输入有效的网址，例如 https://example.com'
+    notice.value = '请输入有效网址，例如 https://example.com'
     return
   }
 
-  const normalizedUrl = parsed.toString()
+  loading.value = true
 
-  if (monitors.value.some(item => item.url === normalizedUrl)) {
-    notice.value = '这个网站已经添加过了'
-    return
+  try {
+    const created = await apiRequest('/api/monitors', {
+      method: 'POST',
+      body: JSON.stringify({ name, url })
+    })
+
+    const monitor = created.monitor
+
+    notice.value = `已添加「${name}」，正在执行首次检测……`
+    showAddModal.value = false
+    newName.value = ''
+    newUrl.value = ''
+
+    await loadMonitors()
+    await checkMonitor(monitor, false)
+  } catch (error) {
+    notice.value = `添加失败：${error.message}`
+  } finally {
+    loading.value = false
   }
+}
 
-  const item = {
-    name,
-    url: normalizedUrl,
-    status: '待检测',
-    latency: '--',
-    latencyMs: null,
-    statusCode: '--',
-    uptime: '--',
-    checking: false,
-    error: ''
+async function checkMonitor(item, showNotice = true) {
+  if (!item?.id) return
+
+  if (busyIds.value.includes(item.id)) return
+  busyIds.value.push(item.id)
+
+  try {
+    const data = await apiRequest('/api/check', {
+      method: 'POST',
+      body: JSON.stringify({
+        monitorId: item.id,
+        url: item.url
+      })
+    })
+
+    await loadMonitors()
+
+    if (showNotice) {
+      notice.value = data.available
+        ? `检测完成：${item.name} 正常，响应时间 ${data.latencyMs} ms`
+        : `检测完成：${item.name} 无法访问`
+    }
+
+    if (showHistoryModal.value && selectedMonitor.value?.id === item.id) {
+      await loadHistory(item)
+    }
+  } catch (error) {
+    notice.value = `检测失败：${error.message}`
+  } finally {
+    busyIds.value = busyIds.value.filter(id => id !== item.id)
   }
+}
 
-  monitors.value.unshift(item)
+async function deleteMonitor(item) {
+  if (!item?.id) return
 
-  newName.value = ''
-  newUrl.value = ''
-  showAddModal.value = false
+  const confirmed = window.confirm(
+    `确定删除「${item.name}」吗？\n该网站的全部历史检测记录也会一并删除。`
+  )
 
-  notice.value = `已添加 ${name}，正在进行首次检测……`
+  if (!confirmed) return
 
-  await checkMonitor(item)
+  try {
+    await apiRequest(`/api/monitors/${encodeURIComponent(item.id)}`, {
+      method: 'DELETE'
+    })
+
+    monitors.value = monitors.value.filter(m => m.id !== item.id)
+    notice.value = `已删除监测目标：${item.name}`
+
+    if (selectedMonitor.value?.id === item.id) {
+      showHistoryModal.value = false
+    }
+  } catch (error) {
+    notice.value = `删除失败：${error.message}`
+  }
+}
+
+async function loadHistory(item) {
+  selectedMonitor.value = item
+  historyRecords.value = []
+
+  try {
+    const data = await apiRequest(
+      `/api/monitors/${encodeURIComponent(item.id)}/history?limit=50`
+    )
+    historyRecords.value = data.records || []
+  } catch (error) {
+    notice.value = `读取历史记录失败：${error.message}`
+  }
+}
+
+async function openHistory(item) {
+  await loadHistory(item)
+  showHistoryModal.value = true
+}
+
+async function refreshAll() {
+  await loadMonitors(true)
 }
 
 function selectNav(name) {
   activeNav.value = name
 
-  if (name !== '总览') {
-    notice.value = `${name}模块将在后续版本逐步开放`
+  if (name === '网站监测') {
+    notice.value = '这里显示数据库中已登记的全部网站监测目标'
+  } else if (name !== '总览') {
+    notice.value = `${name}模块尚未接入，后续继续开发`
   } else {
     notice.value = ''
   }
 }
-</script>
 
+onMounted(() => {
+  loadMonitors()
+})
+</script>
 
 <template>
   <div class="app-shell">
@@ -205,6 +272,7 @@ function selectNav(name) {
       </div>
 
       <div class="nav-caption">工作空间</div>
+
       <nav class="navigation">
         <button
           v-for="item in navItems"
@@ -215,7 +283,9 @@ function selectNav(name) {
         >
           <span class="nav-icon">{{ item.icon }}</span>
           <span>{{ item.name }}</span>
-          <span v-if="item.name === '异常记录'" class="nav-count">2</span>
+          <span v-if="item.name === '异常记录'" class="nav-count">
+            {{ monitors.filter(m => m.status === '异常').length }}
+          </span>
         </button>
       </nav>
 
@@ -223,11 +293,11 @@ function selectNav(name) {
         <div class="system-card">
           <div class="system-dot"></div>
           <div>
-            <strong>系统演示模式</strong>
-            <span>真实监测尚未接入</span>
+            <strong>数据库连接正常</strong>
+            <span>Cloudflare D1 · WebGuard API</span>
           </div>
         </div>
-        <div class="sidebar-footer">WebGuard · Version 1.0</div>
+        <div class="sidebar-footer">WebGuard · Version 1.1</div>
       </div>
     </aside>
 
@@ -238,10 +308,11 @@ function selectNav(name) {
           <span class="breadcrumb-separator">/</span>
           <strong>{{ activeNav }}</strong>
         </div>
+
         <div class="topbar-right">
           <span class="demo-label">
             <span class="demo-dot"></span>
-            DEMO
+            LIVE DATA
           </span>
           <div class="avatar">WG</div>
         </div>
@@ -254,10 +325,16 @@ function selectNav(name) {
             <h1>监测总览</h1>
             <p>集中查看网站运行状态，及时发现潜在服务异常。</p>
           </div>
-          <button class="primary-button" @click="showAddModal = true">
-            <span>＋</span>
-            添加监测目标
-          </button>
+
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button class="secondary-button" @click="refreshAll" :disabled="loading">
+              {{ loading ? '加载中…' : '↻ 刷新数据' }}
+            </button>
+            <button class="primary-button" @click="showAddModal = true">
+              <span>＋</span>
+              添加监测目标
+            </button>
+          </div>
         </section>
 
         <div v-if="notice" class="notice">
@@ -272,7 +349,7 @@ function selectNav(name) {
               <span class="stat-icon blue">◎</span>
             </div>
             <div class="stat-number">{{ monitors.length }}</div>
-            <div class="stat-foot">当前登记的监测目标</div>
+            <div class="stat-foot">数据库中登记的监测目标</div>
           </article>
 
           <article class="stat-card">
@@ -281,7 +358,7 @@ function selectNav(name) {
               <span class="stat-icon green">✓</span>
             </div>
             <div class="stat-number">{{ onlineCount }}</div>
-            <div class="stat-foot">当前实时检测正常的网站数量</div>
+            <div class="stat-foot">最近一次检测正常的网站</div>
           </article>
 
           <article class="stat-card">
@@ -292,16 +369,18 @@ function selectNav(name) {
             <div class="stat-number">
               {{ averageLatency }}<span v-if="averageLatency !== '--'" class="unit">ms</span>
             </div>
-            <div class="stat-foot">示例统计数据</div>
+            <div class="stat-foot">基于各网站最近一次检测</div>
           </article>
 
           <article class="stat-card">
             <div class="stat-top">
-              <span>异常目标</span>
-              <span class="stat-icon orange">↗</span>
+              <span>待检测目标</span>
+              <span class="stat-icon orange">!</span>
             </div>
-            <div class="stat-number">{{ failedCount }}</div>
-            <div class="stat-foot">示例统计数据</div>
+            <div class="stat-number">
+              {{ monitors.filter(m => m.status === '待检测').length }}
+            </div>
+            <div class="stat-foot">尚无有效检测结果的网站</div>
           </article>
         </section>
 
@@ -310,7 +389,7 @@ function selectNav(name) {
             <div class="panel-header">
               <div>
                 <h2>网站监测目标</h2>
-                <p>已登记的网站与服务</p>
+                <p>数据来自 Cloudflare D1 数据库</p>
               </div>
               <button class="text-button" @click="activeNav = '网站监测'">
                 查看全部 →
@@ -324,16 +403,17 @@ function selectNav(name) {
                     <th>监测目标</th>
                     <th>状态</th>
                     <th>响应时间</th>
-                    <th>可用率</th>
                     <th>操作</th>
                   </tr>
                 </thead>
+
                 <tbody>
-                  <tr v-for="item in monitors" :key="item.url">
+                  <tr v-for="item in monitors" :key="item.id">
                     <td>
                       <div class="target-name">{{ item.name }}</div>
                       <div class="target-url">{{ item.url }}</div>
                     </td>
+
                     <td>
                       <span
                         class="status-pill"
@@ -343,21 +423,35 @@ function selectNav(name) {
                         {{ item.status }}
                       </span>
                     </td>
+
                     <td class="numeric">{{ item.latency }}</td>
-                    <td class="numeric">{{ item.uptime }}</td>
+
                     <td>
-                      <button
-                        class="text-button"
-                        :disabled="item.checking"
-                        @click="checkMonitor(item)"
-                      >
-                        {{ item.checking ? '检测中...' : '重新检测' }}
-                      </button>
+                      <div style="display:flex;gap:8px;align-items:center">
+                        <button
+                          class="text-button"
+                          :disabled="busyIds.includes(item.id)"
+                          @click="checkMonitor(item)"
+                        >
+                          {{ busyIds.includes(item.id) ? '检测中…' : '检测' }}
+                        </button>
+                        <button class="text-button" @click="openHistory(item)">
+                          历史
+                        </button>
+                        <button
+                          class="text-button"
+                          style="color:#d45b5b"
+                          @click="deleteMonitor(item)"
+                        >
+                          删除
+                        </button>
+                      </div>
                     </td>
                   </tr>
-                  <tr v-if="monitors.length === 0">
-                    <td colspan="5" style="text-align: center; color: #9ba5b4; padding: 30px;">
-                      暂无监测目标，请点击右上角添加监测目标
+
+                  <tr v-if="!monitors.length">
+                    <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
+                      {{ loading ? '正在读取数据库…' : '暂无监测目标，请点击右上角添加' }}
                     </td>
                   </tr>
                 </tbody>
@@ -366,7 +460,7 @@ function selectNav(name) {
 
             <div class="panel-note">
               <span>ⓘ</span>
-              网站状态由 WebGuard API 实时检测；目前尚未保存历史记录。
+              网站状态、响应时间和监测目标均来自实际 API 与数据库。
             </div>
           </article>
 
@@ -374,13 +468,13 @@ function selectNav(name) {
             <div class="panel-header">
               <div>
                 <h2>近期事件</h2>
-                <p>系统运行动态示例</p>
+                <p>根据最近一次检测结果生成</p>
               </div>
               <span class="event-total">{{ events.length }} 条</span>
             </div>
 
             <div class="event-list">
-              <div v-for="event in events" :key="event.time" class="event-item">
+              <div v-for="(event, index) in events" :key="index" class="event-item">
                 <div class="event-marker" :class="event.type">
                   {{ event.type === 'success' ? '✓' : '!' }}
                 </div>
@@ -389,6 +483,10 @@ function selectNav(name) {
                   <span>{{ event.detail }}</span>
                   <time>{{ event.time }}</time>
                 </div>
+              </div>
+
+              <div v-if="!events.length" style="color:#9ba5b4;font-size:11px;padding:15px 0">
+                暂无检测事件
               </div>
             </div>
           </article>
@@ -399,25 +497,16 @@ function selectNav(name) {
             <div class="panel-header">
               <div>
                 <h2>性能概览</h2>
-                <p>网站响应时间趋势展示区域</p>
+                <p>响应时间统计功能将在下一阶段接入</p>
               </div>
-              <span class="period-label">最近 7 天</span>
+              <span class="period-label">实时数据</span>
             </div>
-            <div class="chart-placeholder">
-              <div class="chart-bars">
-                <div
-                  v-for="(height, index) in [42, 58, 47, 72, 55, 84, 62]"
-                  :key="index"
-                  class="chart-bar"
-                  :style="{ height: height + '%' }"
-                ></div>
-              </div>
-              <div class="chart-labels">
-                <span>周一</span><span>周二</span><span>周三</span>
-                <span>周四</span><span>周五</span><span>周六</span><span>周日</span>
-              </div>
+
+            <div class="ssl-empty">
+              <div class="ssl-shield">↗</div>
+              <strong>当前平均响应时间：{{ averageLatency }}{{ averageLatency === '--' ? '' : ' ms' }}</strong>
+              <span>目前展示各监测目标最近一次检测结果，历史趋势图将在后续版本中接入。</span>
             </div>
-            <div class="chart-disclaimer">示意图，不代表真实采集的性能数据。</div>
           </article>
 
           <article class="panel ssl-panel">
@@ -428,6 +517,7 @@ function selectNav(name) {
               </div>
               <span class="ssl-icon">◇</span>
             </div>
+
             <div class="ssl-empty">
               <div class="ssl-shield">✓</div>
               <strong>等待接入证书检测</strong>
@@ -459,6 +549,7 @@ function selectNav(name) {
             id="monitor-name"
             v-model="newName"
             placeholder="例如：公司官方网站"
+            required
           />
 
           <label for="monitor-url">网站 URL</label>
@@ -466,16 +557,79 @@ function selectNav(name) {
             id="monitor-url"
             v-model="newUrl"
             placeholder="https://example.com"
+            required
           />
 
-          <p class="form-hint">请填写公开的 HTTP 或 HTTPS 地址。添加后将立即发起首次检测。</p>
+          <p class="form-hint">
+            添加后将保存到云端数据库，并自动执行首次网络检测。
+          </p>
+
           <div class="modal-actions">
             <button type="button" class="secondary-button" @click="showAddModal = false">
               取消
             </button>
-            <button type="submit" class="primary-button">添加目标</button>
+            <button type="submit" class="primary-button" :disabled="loading">
+              {{ loading ? '处理中…' : '添加并检测' }}
+            </button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <div
+      v-if="showHistoryModal"
+      class="modal-overlay"
+      @click.self="showHistoryModal = false"
+    >
+      <div class="modal" style="width:min(100%,760px);max-height:85vh;overflow:auto">
+        <div class="modal-header">
+          <div>
+            <h2>检测历史记录</h2>
+            <p>{{ selectedMonitor?.name }} · {{ selectedMonitor?.url }}</p>
+          </div>
+          <button class="close-button" @click="showHistoryModal = false">×</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>检测时间</th>
+                <th>检测结果</th>
+                <th>HTTP 状态码</th>
+                <th>响应时间</th>
+                <th>错误信息</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="record in historyRecords" :key="record.id">
+                <td>{{ formatTime(record.checkedAt) }}</td>
+                <td>
+                  <span
+                    class="status-pill"
+                    :class="record.available ? 'status-ok' : 'status-pending'"
+                  >
+                    {{ record.available ? '正常' : '异常' }}
+                  </span>
+                </td>
+                <td>{{ record.statusCode ?? '--' }}</td>
+                <td>{{ record.latencyMs == null ? '--' : `${record.latencyMs} ms` }}</td>
+                <td>{{ record.error || '--' }}</td>
+              </tr>
+              <tr v-if="!historyRecords.length">
+                <td colspan="5" style="text-align:center;color:#9ba5b4;padding:25px">
+                  暂无历史记录
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="modal-actions" style="margin-top:20px">
+          <button class="secondary-button" @click="showHistoryModal = false">
+            关闭
+          </button>
+        </div>
       </div>
     </div>
   </div>
