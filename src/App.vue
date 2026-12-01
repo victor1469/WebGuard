@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 const API_BASE = 'https://webguard-api.nanjiang958.workers.dev'
 
 const activeNav = ref('总览')
+const alertFilter = ref('all')
 const showAddModal = ref(false)
 const showHistoryModal = ref(false)
 const newUrl = ref('')
@@ -32,6 +33,16 @@ const onlineCount = computed(
 const openIncidentCount = computed(
   () => alerts.value.filter(a => a.eventType === 'down' && !a.resolvedAt).length
 )
+
+const filteredAlerts = computed(() => {
+  if (alertFilter.value === 'down') {
+    return alerts.value.filter(a => a.eventType === 'down')
+  }
+  if (alertFilter.value === 'recovery') {
+    return alerts.value.filter(a => a.eventType === 'recovery')
+  }
+  return alerts.value
+})
 
 const averageLatency = computed(() => {
   const values = monitors.value
@@ -273,11 +284,11 @@ async function refreshAll() {
 function selectNav(name) {
   activeNav.value = name
 
-  if (name === '网站监测') {
-    notice.value = '这里显示数据库中已登记的全部网站监测目标'
-  } else if (name === '异常记录') {
+  if (name === '异常记录') {
     loadAlerts(true)
-  } else if (name !== '总览') {
+  } else if (name === '网站监测') {
+    loadMonitors(true)
+  } else if (!['总览', '系统设置'].includes(name)) {
     notice.value = `${name}模块尚未接入，后续继续开发`
   } else {
     notice.value = ''
@@ -327,7 +338,7 @@ onMounted(() => {
             <span>Cloudflare D1 · WebGuard API</span>
           </div>
         </div>
-        <div class="sidebar-footer">WebGuard · Version 1.2</div>
+        <div class="sidebar-footer">WebGuard · Version 1.3</div>
       </div>
     </aside>
 
@@ -352,12 +363,26 @@ onMounted(() => {
         <section class="welcome-section">
           <div>
             <div class="eyebrow">WEBSITE OPERATIONS CENTER</div>
-            <h1>{{ activeNav === '异常记录' ? '异常与告警记录' : '监测总览' }}</h1>
+            <h1>
+              {{
+                activeNav === '异常记录'
+                  ? '异常与告警记录'
+                  : activeNav === '网站监测'
+                    ? '网站监测管理'
+                    : activeNav === '系统设置'
+                      ? '系统与告警配置'
+                      : '监测总览'
+              }}
+            </h1>
             <p>
               {{
                 activeNav === '异常记录'
                   ? '查看网站宕机、恢复事件以及邮件告警发送状态。'
-                  : '集中查看网站运行状态，及时发现潜在服务异常。'
+                  : activeNav === '网站监测'
+                    ? '集中管理全部监测站点，支持手动检测、查看历史与删除。'
+                    : activeNav === '系统设置'
+                      ? '查看当前零成本运行架构、定时巡检周期与邮件通知说明。'
+                      : '集中查看网站运行状态，及时发现潜在服务异常。'
               }}
             </p>
           </div>
@@ -385,9 +410,17 @@ onMounted(() => {
                 <h2>告警事件明细</h2>
                 <p>来自 Cloudflare D1 · monitor_alerts 表（最新 50 条）</p>
               </div>
-              <button class="text-button" @click="loadAlerts(true)">
-                刷新告警 →
-              </button>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <button class="text-button" @click="alertFilter = 'all'">
+                  全部 ({{ alerts.length }})
+                </button>
+                <button class="text-button" @click="alertFilter = 'down'">
+                  仅异常 ({{ alerts.filter(a => a.eventType === 'down').length }})
+                </button>
+                <button class="text-button" @click="alertFilter = 'recovery'">
+                  仅恢复 ({{ alerts.filter(a => a.eventType === 'recovery').length }})
+                </button>
+              </div>
             </div>
 
             <div class="table-wrap">
@@ -404,7 +437,7 @@ onMounted(() => {
                 </thead>
 
                 <tbody>
-                  <tr v-for="alert in alerts" :key="alert.id">
+                  <tr v-for="alert in filteredAlerts" :key="alert.id">
                     <td>
                       <span
                         class="status-pill"
@@ -435,10 +468,120 @@ onMounted(() => {
                     <td>{{ alert.resolvedAt ? formatTime(alert.resolvedAt) : '未恢复' }}</td>
                   </tr>
 
-                  <tr v-if="!alerts.length">
+                  <tr v-if="!filteredAlerts.length">
                     <td colspan="6" style="text-align:center;color:#9ba5b4;padding:30px">
-                      暂无异常或恢复告警记录
+                      暂无符合条件的告警记录
                     </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </template>
+
+        <template v-else-if="activeNav === '网站监测'">
+          <article class="panel monitor-panel">
+            <div class="panel-header">
+              <div>
+                <h2>全部监测目标</h2>
+                <p>共 {{ monitors.length }} 个已登记目标</p>
+              </div>
+              <button class="text-button" @click="activeNav = '总览'">
+                ← 返回总览
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>监测目标</th>
+                    <th>状态</th>
+                    <th>响应时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  <tr v-for="item in monitors" :key="item.id">
+                    <td>
+                      <div class="target-name">{{ item.name }}</div>
+                      <div class="target-url">{{ item.url }}</div>
+                    </td>
+
+                    <td>
+                      <span
+                        class="status-pill"
+                        :class="item.status === '正常' ? 'status-ok' : 'status-pending'"
+                      >
+                        <span class="status-dot"></span>
+                        {{ item.status }}
+                      </span>
+                    </td>
+
+                    <td class="numeric">{{ item.latency }}</td>
+
+                    <td>
+                      <div style="display:flex;gap:8px;align-items:center">
+                        <button
+                          class="text-button"
+                          :disabled="busyIds.includes(item.id)"
+                          @click="checkMonitor(item)"
+                        >
+                          {{ busyIds.includes(item.id) ? '检测中…' : '检测' }}
+                        </button>
+                        <button class="text-button" @click="openHistory(item)">
+                          历史
+                        </button>
+                        <button
+                          class="text-button"
+                          style="color:#d45b5b"
+                          @click="deleteMonitor(item)"
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+
+                  <tr v-if="!monitors.length">
+                    <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
+                      {{ loading ? '正在读取数据库…' : '暂无监测目标，请点击右上角添加' }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </template>
+
+        <template v-else-if="activeNav === '系统设置'">
+          <article class="panel monitor-panel">
+            <div class="panel-header">
+              <div>
+                <h2>运行策略与零成本架构说明</h2>
+                <p>当前配置由 Cloudflare Worker 环境变量与 Cron Trigger 托管</p>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <tbody>
+                  <tr>
+                    <td><strong>自动巡检频率</strong></td>
+                    <td>每 5 分钟执行一次（Cron: */5 * * * *）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>告警通知机制</strong></td>
+                    <td>状态发生“异常”或“恢复”时触发邮件发送（仅状态跃迁时发信）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>后端与数据库</strong></td>
+                    <td>Cloudflare Workers + Cloudflare D1（免费额度内运行）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>前端托管</strong></td>
+                    <td>Cloudflare Pages（webguard-9rb.pages.dev）</td>
                   </tr>
                 </tbody>
               </table>
