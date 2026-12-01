@@ -1,4 +1,3 @@
-
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 
@@ -12,6 +11,7 @@ const newName = ref('')
 const notice = ref('')
 const loading = ref(false)
 const monitors = ref([])
+const alerts = ref([])
 const historyRecords = ref([])
 const selectedMonitor = ref(null)
 const busyIds = ref([])
@@ -29,6 +29,10 @@ const onlineCount = computed(
   () => monitors.value.filter(item => item.status === '正常').length
 )
 
+const openIncidentCount = computed(
+  () => alerts.value.filter(a => a.eventType === 'down' && !a.resolvedAt).length
+)
+
 const averageLatency = computed(() => {
   const values = monitors.value
     .map(item => Number(item.latencyMs))
@@ -39,6 +43,15 @@ const averageLatency = computed(() => {
 })
 
 const events = computed(() => {
+  if (alerts.value.length) {
+    return alerts.value.slice(0, 5).map(item => ({
+      type: item.eventType === 'recovery' ? 'success' : 'warning',
+      title: item.eventType === 'recovery' ? '服务已恢复正常' : '检测到服务异常',
+      detail: item.message || `${item.monitorName} · ${item.monitorUrl}`,
+      time: formatTime(item.createdAt)
+    }))
+  }
+
   return [...monitors.value]
     .filter(item => item.lastCheckedAt)
     .sort((a, b) => new Date(b.lastCheckedAt) - new Date(a.lastCheckedAt))
@@ -68,11 +81,11 @@ function formatTime(value) {
   })
 }
 
-function formatShortTime(value) {
-  if (!value) return '--'
-  return new Date(value).toLocaleTimeString('zh-CN', {
-    hour12: false
-  })
+function formatEmailStatus(status) {
+  if (status === 'sent') return '已发送'
+  if (status === 'failed') return '发送失败'
+  if (status === 'pending') return '待发送'
+  return '未触发'
 }
 
 async function apiRequest(path, options = {}) {
@@ -115,6 +128,19 @@ async function loadMonitors(showMessage = false) {
   }
 }
 
+async function loadAlerts(showMessage = false) {
+  try {
+    const data = await apiRequest('/api/alerts?limit=50')
+    alerts.value = data.alerts || []
+
+    if (showMessage) {
+      notice.value = `已加载 ${alerts.value.length} 条告警事件`
+    }
+  } catch (error) {
+    notice.value = `读取告警记录失败：${error.message}`
+  }
+}
+
 async function addMonitor() {
   const name = newName.value.trim()
   let url = newUrl.value.trim()
@@ -153,7 +179,7 @@ async function addMonitor() {
     newName.value = ''
     newUrl.value = ''
 
-    await loadMonitors()
+    await Promise.all([loadMonitors(), loadAlerts()])
     await checkMonitor(monitor, false)
   } catch (error) {
     notice.value = `添加失败：${error.message}`
@@ -177,7 +203,7 @@ async function checkMonitor(item, showNotice = true) {
       })
     })
 
-    await loadMonitors()
+    await Promise.all([loadMonitors(), loadAlerts()])
 
     if (showNotice) {
       notice.value = data.available
@@ -210,6 +236,7 @@ async function deleteMonitor(item) {
     })
 
     monitors.value = monitors.value.filter(m => m.id !== item.id)
+    await loadAlerts()
     notice.value = `已删除监测目标：${item.name}`
 
     if (selectedMonitor.value?.id === item.id) {
@@ -240,7 +267,7 @@ async function openHistory(item) {
 }
 
 async function refreshAll() {
-  await loadMonitors(true)
+  await Promise.all([loadMonitors(true), loadAlerts(false)])
 }
 
 function selectNav(name) {
@@ -248,6 +275,8 @@ function selectNav(name) {
 
   if (name === '网站监测') {
     notice.value = '这里显示数据库中已登记的全部网站监测目标'
+  } else if (name === '异常记录') {
+    loadAlerts(true)
   } else if (name !== '总览') {
     notice.value = `${name}模块尚未接入，后续继续开发`
   } else {
@@ -257,6 +286,7 @@ function selectNav(name) {
 
 onMounted(() => {
   loadMonitors()
+  loadAlerts()
 })
 </script>
 
@@ -284,7 +314,7 @@ onMounted(() => {
           <span class="nav-icon">{{ item.icon }}</span>
           <span>{{ item.name }}</span>
           <span v-if="item.name === '异常记录'" class="nav-count">
-            {{ monitors.filter(m => m.status === '异常').length }}
+            {{ openIncidentCount }}
           </span>
         </button>
       </nav>
@@ -297,7 +327,7 @@ onMounted(() => {
             <span>Cloudflare D1 · WebGuard API</span>
           </div>
         </div>
-        <div class="sidebar-footer">WebGuard · Version 1.1</div>
+        <div class="sidebar-footer">WebGuard · Version 1.2</div>
       </div>
     </aside>
 
@@ -322,8 +352,14 @@ onMounted(() => {
         <section class="welcome-section">
           <div>
             <div class="eyebrow">WEBSITE OPERATIONS CENTER</div>
-            <h1>监测总览</h1>
-            <p>集中查看网站运行状态，及时发现潜在服务异常。</p>
+            <h1>{{ activeNav === '异常记录' ? '异常与告警记录' : '监测总览' }}</h1>
+            <p>
+              {{
+                activeNav === '异常记录'
+                  ? '查看网站宕机、恢复事件以及邮件告警发送状态。'
+                  : '集中查看网站运行状态，及时发现潜在服务异常。'
+              }}
+            </p>
           </div>
 
           <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -342,57 +378,15 @@ onMounted(() => {
           <button @click="notice = ''">×</button>
         </div>
 
-        <section class="stats-grid">
-          <article class="stat-card">
-            <div class="stat-top">
-              <span>监测目标</span>
-              <span class="stat-icon blue">◎</span>
-            </div>
-            <div class="stat-number">{{ monitors.length }}</div>
-            <div class="stat-foot">数据库中登记的监测目标</div>
-          </article>
-
-          <article class="stat-card">
-            <div class="stat-top">
-              <span>运行正常</span>
-              <span class="stat-icon green">✓</span>
-            </div>
-            <div class="stat-number">{{ onlineCount }}</div>
-            <div class="stat-foot">最近一次检测正常的网站</div>
-          </article>
-
-          <article class="stat-card">
-            <div class="stat-top">
-              <span>平均响应时间</span>
-              <span class="stat-icon purple">◷</span>
-            </div>
-            <div class="stat-number">
-              {{ averageLatency }}<span v-if="averageLatency !== '--'" class="unit">ms</span>
-            </div>
-            <div class="stat-foot">基于各网站最近一次检测</div>
-          </article>
-
-          <article class="stat-card">
-            <div class="stat-top">
-              <span>待检测目标</span>
-              <span class="stat-icon orange">!</span>
-            </div>
-            <div class="stat-number">
-              {{ monitors.filter(m => m.status === '待检测').length }}
-            </div>
-            <div class="stat-foot">尚无有效检测结果的网站</div>
-          </article>
-        </section>
-
-        <section class="content-grid">
+        <template v-if="activeNav === '异常记录'">
           <article class="panel monitor-panel">
             <div class="panel-header">
               <div>
-                <h2>网站监测目标</h2>
-                <p>数据来自 Cloudflare D1 数据库</p>
+                <h2>告警事件明细</h2>
+                <p>来自 Cloudflare D1 · monitor_alerts 表（最新 50 条）</p>
               </div>
-              <button class="text-button" @click="activeNav = '网站监测'">
-                查看全部 →
+              <button class="text-button" @click="loadAlerts(true)">
+                刷新告警 →
               </button>
             </div>
 
@@ -400,131 +394,241 @@ onMounted(() => {
               <table>
                 <thead>
                   <tr>
+                    <th>事件类型</th>
                     <th>监测目标</th>
-                    <th>状态</th>
-                    <th>响应时间</th>
-                    <th>操作</th>
+                    <th>说明 / 错误</th>
+                    <th>邮件状态</th>
+                    <th>触发时间</th>
+                    <th>恢复时间</th>
                   </tr>
                 </thead>
 
                 <tbody>
-                  <tr v-for="item in monitors" :key="item.id">
-                    <td>
-                      <div class="target-name">{{ item.name }}</div>
-                      <div class="target-url">{{ item.url }}</div>
-                    </td>
-
+                  <tr v-for="alert in alerts" :key="alert.id">
                     <td>
                       <span
                         class="status-pill"
-                        :class="item.status === '正常' ? 'status-ok' : 'status-pending'"
+                        :class="alert.eventType === 'recovery' ? 'status-ok' : 'status-pending'"
                       >
                         <span class="status-dot"></span>
-                        {{ item.status }}
+                        {{ alert.eventType === 'recovery' ? '恢复正常' : '服务异常' }}
                       </span>
                     </td>
 
-                    <td class="numeric">{{ item.latency }}</td>
+                    <td>
+                      <div class="target-name">{{ alert.monitorName }}</div>
+                      <div class="target-url">{{ alert.monitorUrl }}</div>
+                    </td>
 
                     <td>
-                      <div style="display:flex;gap:8px;align-items:center">
-                        <button
-                          class="text-button"
-                          :disabled="busyIds.includes(item.id)"
-                          @click="checkMonitor(item)"
-                        >
-                          {{ busyIds.includes(item.id) ? '检测中…' : '检测' }}
-                        </button>
-                        <button class="text-button" @click="openHistory(item)">
-                          历史
-                        </button>
-                        <button
-                          class="text-button"
-                          style="color:#d45b5b"
-                          @click="deleteMonitor(item)"
-                        >
-                          删除
-                        </button>
+                      <div>{{ alert.message }}</div>
+                      <div v-if="alert.emailError" class="target-url" style="color:#d45b5b">
+                        邮件错误：{{ alert.emailError }}
                       </div>
                     </td>
+
+                    <td>
+                      {{ formatEmailStatus(alert.emailStatus) }}
+                    </td>
+
+                    <td>{{ formatTime(alert.createdAt) }}</td>
+                    <td>{{ alert.resolvedAt ? formatTime(alert.resolvedAt) : '未恢复' }}</td>
                   </tr>
 
-                  <tr v-if="!monitors.length">
-                    <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
-                      {{ loading ? '正在读取数据库…' : '暂无监测目标，请点击右上角添加' }}
+                  <tr v-if="!alerts.length">
+                    <td colspan="6" style="text-align:center;color:#9ba5b4;padding:30px">
+                      暂无异常或恢复告警记录
                     </td>
                   </tr>
                 </tbody>
               </table>
             </div>
-
-            <div class="panel-note">
-              <span>ⓘ</span>
-              网站状态、响应时间和监测目标均来自实际 API 与数据库。
-            </div>
           </article>
+        </template>
 
-          <article class="panel event-panel">
-            <div class="panel-header">
-              <div>
-                <h2>近期事件</h2>
-                <p>根据最近一次检测结果生成</p>
+        <template v-else>
+          <section class="stats-grid">
+            <article class="stat-card">
+              <div class="stat-top">
+                <span>监测目标</span>
+                <span class="stat-icon blue">◎</span>
               </div>
-              <span class="event-total">{{ events.length }} 条</span>
-            </div>
+              <div class="stat-number">{{ monitors.length }}</div>
+              <div class="stat-foot">数据库中登记的监测目标</div>
+            </article>
 
-            <div class="event-list">
-              <div v-for="(event, index) in events" :key="index" class="event-item">
-                <div class="event-marker" :class="event.type">
-                  {{ event.type === 'success' ? '✓' : '!' }}
+            <article class="stat-card">
+              <div class="stat-top">
+                <span>运行正常</span>
+                <span class="stat-icon green">✓</span>
+              </div>
+              <div class="stat-number">{{ onlineCount }}</div>
+              <div class="stat-foot">最近一次检测正常的网站</div>
+            </article>
+
+            <article class="stat-card">
+              <div class="stat-top">
+                <span>平均响应时间</span>
+                <span class="stat-icon purple">◷</span>
+              </div>
+              <div class="stat-number">
+                {{ averageLatency }}<span v-if="averageLatency !== '--'" class="unit">ms</span>
+              </div>
+              <div class="stat-foot">基于各网站最近一次检测</div>
+            </article>
+
+            <article class="stat-card">
+              <div class="stat-top">
+                <span>未恢复异常</span>
+                <span class="stat-icon orange">!</span>
+              </div>
+              <div class="stat-number">{{ openIncidentCount }}</div>
+              <div class="stat-foot">当前仍处于异常状态的事件</div>
+            </article>
+          </section>
+
+          <section class="content-grid">
+            <article class="panel monitor-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>网站监测目标</h2>
+                  <p>数据来自 Cloudflare D1 数据库</p>
                 </div>
-                <div class="event-body">
-                  <strong>{{ event.title }}</strong>
-                  <span>{{ event.detail }}</span>
-                  <time>{{ event.time }}</time>
+                <button class="text-button" @click="activeNav = '网站监测'">
+                  查看全部 →
+                </button>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>监测目标</th>
+                      <th>状态</th>
+                      <th>响应时间</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+
+                  <tbody>
+                    <tr v-for="item in monitors" :key="item.id">
+                      <td>
+                        <div class="target-name">{{ item.name }}</div>
+                        <div class="target-url">{{ item.url }}</div>
+                      </td>
+
+                      <td>
+                        <span
+                          class="status-pill"
+                          :class="item.status === '正常' ? 'status-ok' : 'status-pending'"
+                        >
+                          <span class="status-dot"></span>
+                          {{ item.status }}
+                        </span>
+                      </td>
+
+                      <td class="numeric">{{ item.latency }}</td>
+
+                      <td>
+                        <div style="display:flex;gap:8px;align-items:center">
+                          <button
+                            class="text-button"
+                            :disabled="busyIds.includes(item.id)"
+                            @click="checkMonitor(item)"
+                          >
+                            {{ busyIds.includes(item.id) ? '检测中…' : '检测' }}
+                          </button>
+                          <button class="text-button" @click="openHistory(item)">
+                            历史
+                          </button>
+                          <button
+                            class="text-button"
+                            style="color:#d45b5b"
+                            @click="deleteMonitor(item)"
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+
+                    <tr v-if="!monitors.length">
+                      <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
+                        {{ loading ? '正在读取数据库…' : '暂无监测目标，请点击右上角添加' }}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="panel-note">
+                <span>ⓘ</span>
+                网站状态、响应时间和监测目标均来自实际 API 与数据库。
+              </div>
+            </article>
+
+            <article class="panel event-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>近期事件</h2>
+                  <p>根据告警记录与检测结果生成</p>
+                </div>
+                <span class="event-total">{{ events.length }} 条</span>
+              </div>
+
+              <div class="event-list">
+                <div v-for="(event, index) in events" :key="index" class="event-item">
+                  <div class="event-marker" :class="event.type">
+                    {{ event.type === 'success' ? '✓' : '!' }}
+                  </div>
+                  <div class="event-body">
+                    <strong>{{ event.title }}</strong>
+                    <span>{{ event.detail }}</span>
+                    <time>{{ event.time }}</time>
+                  </div>
+                </div>
+
+                <div v-if="!events.length" style="color:#9ba5b4;font-size:11px;padding:15px 0">
+                  暂无检测事件
                 </div>
               </div>
+            </article>
+          </section>
 
-              <div v-if="!events.length" style="color:#9ba5b4;font-size:11px;padding:15px 0">
-                暂无检测事件
+          <section class="bottom-grid">
+            <article class="panel performance-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>性能概览</h2>
+                  <p>响应时间统计功能将在下一阶段接入</p>
+                </div>
+                <span class="period-label">实时数据</span>
               </div>
-            </div>
-          </article>
-        </section>
 
-        <section class="bottom-grid">
-          <article class="panel performance-panel">
-            <div class="panel-header">
-              <div>
-                <h2>性能概览</h2>
-                <p>响应时间统计功能将在下一阶段接入</p>
+              <div class="ssl-empty">
+                <div class="ssl-shield">↗</div>
+                <strong>当前平均响应时间：{{ averageLatency }}{{ averageLatency === '--' ? '' : ' ms' }}</strong>
+                <span>目前展示各监测目标最近一次检测结果，历史趋势图将在后续版本中接入。</span>
               </div>
-              <span class="period-label">实时数据</span>
-            </div>
+            </article>
 
-            <div class="ssl-empty">
-              <div class="ssl-shield">↗</div>
-              <strong>当前平均响应时间：{{ averageLatency }}{{ averageLatency === '--' ? '' : ' ms' }}</strong>
-              <span>目前展示各监测目标最近一次检测结果，历史趋势图将在后续版本中接入。</span>
-            </div>
-          </article>
-
-          <article class="panel ssl-panel">
-            <div class="panel-header">
-              <div>
-                <h2>SSL 证书状态</h2>
-                <p>证书有效期监测模块</p>
+            <article class="panel ssl-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>SSL 证书状态</h2>
+                  <p>证书有效期监测模块</p>
+                </div>
+                <span class="ssl-icon">◇</span>
               </div>
-              <span class="ssl-icon">◇</span>
-            </div>
 
-            <div class="ssl-empty">
-              <div class="ssl-shield">✓</div>
-              <strong>等待接入证书检测</strong>
-              <span>接入监测服务后，将展示证书有效期及到期提醒。</span>
-            </div>
-          </article>
-        </section>
+              <div class="ssl-empty">
+                <div class="ssl-shield">✓</div>
+                <strong>等待接入证书检测</strong>
+                <span>接入监测服务后，将展示证书有效期及到期提醒。</span>
+              </div>
+            </article>
+          </section>
+        </template>
 
         <footer class="page-footer">
           <span>© 2026 WebGuard. All rights reserved.</span>
