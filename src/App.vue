@@ -7,8 +7,14 @@ const activeNav = ref('总览')
 const alertFilter = ref('all')
 const showAddModal = ref(false)
 const showHistoryModal = ref(false)
+const showWorkspaceModal = ref(false)
+
 const newUrl = ref('')
 const newName = ref('')
+const newWsName = ref('')
+const newWsKey = ref('')
+const newWsSlug = ref('')
+
 const notice = ref('')
 const loading = ref(false)
 const monitors = ref([])
@@ -16,6 +22,34 @@ const alerts = ref([])
 const historyRecords = ref([])
 const selectedMonitor = ref(null)
 const busyIds = ref([])
+
+const workspaces = ref([
+  { id: 'default', name: '默认工作区', publicSlug: 'default', requiresKey: false }
+])
+const currentWorkspaceId = ref(localStorage.getItem('wg_workspace_id') || 'default')
+const workspaceKeys = ref(
+  JSON.parse(localStorage.getItem('wg_workspace_keys') || '{}')
+)
+
+// 公开状态页模式（通过 URL 参数 ?status=xxx 进入）
+const publicSlugParam = ref(
+  new URLSearchParams(window.location.search).get('status') || ''
+)
+const isPublicView = computed(() => Boolean(publicSlugParam.value))
+const publicData = ref(null)
+const publicError = ref('')
+
+const currentWorkspace = computed(
+  () =>
+    workspaces.value.find(w => w.id === currentWorkspaceId.value) ||
+    workspaces.value[0] ||
+    { id: 'default', name: '默认工作区', publicSlug: 'default', requiresKey: false }
+)
+
+const publicShareUrl = computed(() => {
+  const slug = currentWorkspace.value?.publicSlug || 'default'
+  return `${window.location.origin}/?status=${encodeURIComponent(slug)}`
+})
 
 const navItems = [
   { name: '总览', icon: '▦' },
@@ -99,13 +133,23 @@ function formatEmailStatus(status) {
   return '未触发'
 }
 
-async function apiRequest(path, options = {}) {
+async function apiRequest(path, options = {}, skipWorkspaceHeaders = false) {
+  const headers = {
+    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    ...options.headers
+  }
+
+  if (!skipWorkspaceHeaders) {
+    headers['X-Workspace-Id'] = currentWorkspaceId.value || 'default'
+    const key = workspaceKeys.value[currentWorkspaceId.value] || ''
+    if (key) {
+      headers['X-Workspace-Key'] = key
+    }
+  }
+
   const response = await fetch(`${API_BASE}${path}`, {
     ...options,
-    headers: {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...options.headers
-    }
+    headers
   })
 
   let data
@@ -116,10 +160,123 @@ async function apiRequest(path, options = {}) {
   }
 
   if (!response.ok || data.success === false) {
-    throw new Error(data.error || data.message || `请求失败：HTTP ${response.status}`)
+    const err = new Error(data.error || data.message || `请求失败：HTTP ${response.status}`)
+    err.status = response.status
+    throw err
   }
 
   return data
+}
+
+async function loadPublicStatus() {
+  loading.value = true
+  publicError.value = ''
+  try {
+    const data = await apiRequest(
+      `/api/public/status/${encodeURIComponent(publicSlugParam.value)}`,
+      {},
+      true
+    )
+    publicData.value = data
+  } catch (error) {
+    publicError.value = error.message
+  } finally {
+    loading.value = false
+  }
+}
+
+function exitPublicView() {
+  const url = new URL(window.location.href)
+  url.searchParams.delete('status')
+  window.location.href = url.toString()
+}
+
+async function loadWorkspaces() {
+  try {
+    const data = await apiRequest('/api/workspaces', {}, true)
+    if (Array.isArray(data.workspaces) && data.workspaces.length) {
+      workspaces.value = data.workspaces
+      if (!workspaces.value.some(w => w.id === currentWorkspaceId.value)) {
+        currentWorkspaceId.value = workspaces.value[0].id
+        localStorage.setItem('wg_workspace_id', currentWorkspaceId.value)
+      }
+    }
+  } catch (error) {
+    notice.value = `读取工作区失败：${error.message}`
+  }
+}
+
+async function switchWorkspace(nextId) {
+  const targetWs = workspaces.value.find(w => w.id === nextId)
+  if (!targetWs) return
+
+  if (targetWs.requiresKey && !workspaceKeys.value[nextId]) {
+    const inputKey = window.prompt(`工作区「${targetWs.name}」受口令保护，请输入访问口令：`)
+    if (inputKey === null) return
+    workspaceKeys.value = {
+      ...workspaceKeys.value,
+      [nextId]: inputKey.trim()
+    }
+    localStorage.setItem('wg_workspace_keys', JSON.stringify(workspaceKeys.value))
+  }
+
+  currentWorkspaceId.value = nextId
+  localStorage.setItem('wg_workspace_id', nextId)
+  monitors.value = []
+  alerts.value = []
+  await refreshAll()
+}
+
+async function createNewWorkspace() {
+  const name = newWsName.value.trim()
+  const accessKey = newWsKey.value.trim()
+  const publicSlug = newWsSlug.value.trim()
+
+  if (!name) {
+    notice.value = '请填写工作区名称'
+    return
+  }
+
+  loading.value = true
+  try {
+    const created = await apiRequest(
+      '/api/workspaces',
+      {
+        method: 'POST',
+        body: JSON.stringify({ name, accessKey, publicSlug })
+      },
+      true
+    )
+
+    const ws = created.workspace
+    if (accessKey) {
+      workspaceKeys.value = {
+        ...workspaceKeys.value,
+        [ws.id]: accessKey
+      }
+      localStorage.setItem('wg_workspace_keys', JSON.stringify(workspaceKeys.value))
+    }
+
+    showWorkspaceModal.value = false
+    newWsName.value = ''
+    newWsKey.value = ''
+    newWsSlug.value = ''
+
+    await loadWorkspaces()
+    currentWorkspaceId.value = ws.id
+    localStorage.setItem('wg_workspace_id', ws.id)
+    notice.value = `已创建并切换到工作区「${ws.name}」`
+    await refreshAll()
+  } catch (error) {
+    notice.value = `创建工作区失败：${error.message}`
+  } finally {
+    loading.value = false
+  }
+}
+
+function copyPublicLink() {
+  navigator.clipboard?.writeText(publicShareUrl.value)
+  notice.value = `已复制公开状态页链接：${publicShareUrl.value}`
 }
 
 async function loadMonitors(showMessage = false) {
@@ -130,9 +287,15 @@ async function loadMonitors(showMessage = false) {
     monitors.value = (data.monitors || []).map(formatMonitor)
 
     if (showMessage) {
-      notice.value = `已从数据库加载 ${monitors.value.length} 个监测目标`
+      notice.value = `已从「${currentWorkspace.value.name}」加载 ${monitors.value.length} 个监测目标`
     }
   } catch (error) {
+    if (error.status === 401) {
+      const updated = { ...workspaceKeys.value }
+      delete updated[currentWorkspaceId.value]
+      workspaceKeys.value = updated
+      localStorage.setItem('wg_workspace_keys', JSON.stringify(updated))
+    }
     notice.value = `读取监测列表失败：${error.message}`
   } finally {
     loading.value = false
@@ -295,20 +458,189 @@ function selectNav(name) {
   }
 }
 
-onMounted(() => {
-  loadMonitors()
-  loadAlerts()
+onMounted(async () => {
+  if (isPublicView.value) {
+    await loadPublicStatus()
+    return
+  }
+  await loadWorkspaces()
+  await Promise.all([loadMonitors(), loadAlerts()])
 })
 </script>
 
 <template>
-  <div class="app-shell">
+  <!-- 公开只读状态页（无需登录，适合比赛展示/对外分享） -->
+  <div v-if="isPublicView" class="page-container" style="max-width:960px;margin:0 auto;padding:32px 20px">
+    <section class="welcome-section">
+      <div>
+        <div class="eyebrow">WEBGUARD PUBLIC STATUS PAGE</div>
+        <h1>{{ publicData?.workspace?.name || '系统运行状态' }}</h1>
+        <p>对外公开只读服务状态看板 · 每 5 分钟自动更新</p>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="secondary-button" @click="loadPublicStatus" :disabled="loading">
+          {{ loading ? '刷新中…' : '↻ 刷新状态' }}
+        </button>
+        <button class="primary-button" @click="exitPublicView">
+          进入管理控制台
+        </button>
+      </div>
+    </section>
+
+    <div v-if="publicError" class="notice">
+      <span>{{ publicError }}</span>
+    </div>
+
+    <template v-else-if="publicData">
+      <section class="stats-grid">
+        <article class="stat-card">
+          <div class="stat-top"><span>整体服务状态</span></div>
+          <div class="stat-number" style="font-size:22px">{{ publicData.summary.overallStatus }}</div>
+          <div class="stat-foot">更新于 {{ formatTime(publicData.generatedAt) }}</div>
+        </article>
+        <article class="stat-card">
+          <div class="stat-top"><span>公开监测服务数</span></div>
+          <div class="stat-number">{{ publicData.summary.total }}</div>
+          <div class="stat-foot">当前工作区登记的公开服务</div>
+        </article>
+        <article class="stat-card">
+          <div class="stat-top"><span>运行正常</span></div>
+          <div class="stat-number">{{ publicData.summary.healthy }}</div>
+          <div class="stat-foot">在线可用服务</div>
+        </article>
+        <article class="stat-card">
+          <div class="stat-top"><span>当前异常</span></div>
+          <div class="stat-number">{{ publicData.summary.down }}</div>
+          <div class="stat-foot">正在恢复中的异常服务</div>
+        </article>
+      </section>
+
+      <article class="panel monitor-panel" style="margin-bottom:20px">
+        <div class="panel-header">
+          <div>
+            <h2>服务可用性列表</h2>
+            <p>只读公开视图</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>服务名称</th>
+                <th>运行状态</th>
+                <th>响应延迟</th>
+                <th>最近检测时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="m in publicData.monitors" :key="m.id">
+                <td>
+                  <div class="target-name">{{ m.name }}</div>
+                  <div class="target-url">{{ m.url }}</div>
+                </td>
+                <td>
+                  <span
+                    class="status-pill"
+                    :class="m.status === '正常' ? 'status-ok' : 'status-pending'"
+                  >
+                    <span class="status-dot"></span>
+                    {{ m.status }}
+                  </span>
+                </td>
+                <td class="numeric">{{ m.latencyMs == null ? '--' : `${m.latencyMs} ms` }}</td>
+                <td>{{ formatTime(m.lastCheckedAt) }}</td>
+              </tr>
+              <tr v-if="!publicData.monitors.length">
+                <td colspan="4" style="text-align:center;color:#9ba5b4;padding:28px">
+                  该状态页暂无公开监测目标
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="panel monitor-panel">
+        <div class="panel-header">
+          <div>
+            <h2>近期状态公告</h2>
+            <p>最近 10 条异常与恢复通告</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>服务</th>
+                <th>通告说明</th>
+                <th>时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="inc in publicData.recentIncidents" :key="inc.id">
+                <td>
+                  <span
+                    class="status-pill"
+                    :class="inc.eventType === 'recovery' ? 'status-ok' : 'status-pending'"
+                  >
+                    {{ inc.eventType === 'recovery' ? '已恢复' : '异常中' }}
+                  </span>
+                </td>
+                <td>{{ inc.monitorName }}</td>
+                <td>{{ inc.message }}</td>
+                <td>{{ formatTime(inc.createdAt) }}</td>
+              </tr>
+              <tr v-if="!publicData.recentIncidents.length">
+                <td colspan="4" style="text-align:center;color:#9ba5b4;padding:24px">
+                  近期运行平稳，无异常通告
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </template>
+  </div>
+
+  <!-- 管理控制台模式 -->
+  <div v-else class="app-shell">
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-mark">W</div>
         <div>
           <div class="brand-name">WebGuard</div>
           <div class="brand-subtitle">MONITORING PLATFORM</div>
+        </div>
+      </div>
+
+      <!-- 工作区切换与隔离区 -->
+      <div style="padding:0 14px 12px">
+        <div class="nav-caption" style="padding-left:0;margin-bottom:6px">当前工作区（数据隔离）</div>
+        <select
+          :value="currentWorkspaceId"
+          @change="switchWorkspace($event.target.value)"
+          style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid #d9e1ec;background:#fff;font-size:12px;margin-bottom:8px"
+        >
+          <option v-for="ws in workspaces" :key="ws.id" :value="ws.id">
+            {{ ws.name }}{{ ws.requiresKey ? ' 🔒' : '' }}
+          </option>
+        </select>
+        <div style="display:flex;gap:6px">
+          <button
+            class="secondary-button"
+            style="flex:1;padding:6px 8px;font-size:11px"
+            @click="showWorkspaceModal = true"
+          >
+            ＋ 新建分组
+          </button>
+          <button
+            class="secondary-button"
+            style="flex:1;padding:6px 8px;font-size:11px"
+            @click="copyPublicLink"
+          >
+            分享状态页
+          </button>
         </div>
       </div>
 
@@ -334,23 +666,32 @@ onMounted(() => {
         <div class="system-card">
           <div class="system-dot"></div>
           <div>
-            <strong>数据库连接正常</strong>
-            <span>Cloudflare D1 · WebGuard API</span>
+            <strong>{{ currentWorkspace.name }}</strong>
+            <span>Cloudflare D1 · 数据隔离已启用</span>
           </div>
         </div>
-        <div class="sidebar-footer">WebGuard · Version 1.3</div>
+        <div class="sidebar-footer">WebGuard · Version 2.0</div>
       </div>
     </aside>
 
     <main class="main-content">
       <header class="topbar">
         <div class="breadcrumb">
-          <span>工作空间</span>
+          <span>{{ currentWorkspace.name }}</span>
           <span class="breadcrumb-separator">/</span>
           <strong>{{ activeNav }}</strong>
         </div>
 
         <div class="topbar-right">
+          <a
+            :href="publicShareUrl"
+            target="_blank"
+            rel="noopener"
+            class="text-button"
+            style="margin-right:12px"
+          >
+            打开公开状态页 ↗
+          </a>
           <span class="demo-label">
             <span class="demo-dot"></span>
             LIVE DATA
@@ -362,7 +703,7 @@ onMounted(() => {
       <div class="page-container">
         <section class="welcome-section">
           <div>
-            <div class="eyebrow">WEBSITE OPERATIONS CENTER</div>
+            <div class="eyebrow">WEBSITE OPERATIONS CENTER · {{ currentWorkspace.name }}</div>
             <h1>
               {{
                 activeNav === '异常记录'
@@ -370,19 +711,19 @@ onMounted(() => {
                   : activeNav === '网站监测'
                     ? '网站监测管理'
                     : activeNav === '系统设置'
-                      ? '系统与告警配置'
+                      ? '系统与公开状态页设置'
                       : '监测总览'
               }}
             </h1>
             <p>
               {{
                 activeNav === '异常记录'
-                  ? '查看网站宕机、恢复事件以及邮件告警发送状态。'
+                  ? '查看当前工作区网站宕机、恢复事件以及邮件告警发送状态。'
                   : activeNav === '网站监测'
-                    ? '集中管理全部监测站点，支持手动检测、查看历史与删除。'
+                    ? '集中管理当前工作区监测站点，支持手动检测、查看历史与删除。'
                     : activeNav === '系统设置'
-                      ? '查看当前零成本运行架构、定时巡检周期与邮件通知说明。'
-                      : '集中查看网站运行状态，及时发现潜在服务异常。'
+                      ? '查看工作区隔离信息、公开状态页地址与零成本配额保护策略。'
+                      : '集中查看当前工作区网站运行状态，及时发现潜在服务异常。'
               }}
             </p>
           </div>
@@ -408,7 +749,7 @@ onMounted(() => {
             <div class="panel-header">
               <div>
                 <h2>告警事件明细</h2>
-                <p>来自 Cloudflare D1 · monitor_alerts 表（最新 50 条）</p>
+                <p>当前工作区 · {{ currentWorkspace.name }}（最新 50 条）</p>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <button class="text-button" @click="alertFilter = 'all'">
@@ -470,7 +811,7 @@ onMounted(() => {
 
                   <tr v-if="!filteredAlerts.length">
                     <td colspan="6" style="text-align:center;color:#9ba5b4;padding:30px">
-                      暂无符合条件的告警记录
+                      当前工作区暂无符合条件的告警记录
                     </td>
                   </tr>
                 </tbody>
@@ -484,7 +825,7 @@ onMounted(() => {
             <div class="panel-header">
               <div>
                 <h2>全部监测目标</h2>
-                <p>共 {{ monitors.length }} 个已登记目标</p>
+                <p>当前工作区共 {{ monitors.length }} 个已登记目标（上限 20 个）</p>
               </div>
               <button class="text-button" @click="activeNav = '总览'">
                 ← 返回总览
@@ -546,7 +887,7 @@ onMounted(() => {
 
                   <tr v-if="!monitors.length">
                     <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
-                      {{ loading ? '正在读取数据库…' : '暂无监测目标，请点击右上角添加' }}
+                      {{ loading ? '正在读取数据库…' : '当前工作区暂无监测目标，请点击右上角添加' }}
                     </td>
                   </tr>
                 </tbody>
@@ -559,29 +900,34 @@ onMounted(() => {
           <article class="panel monitor-panel">
             <div class="panel-header">
               <div>
-                <h2>运行策略与零成本架构说明</h2>
-                <p>当前配置由 Cloudflare Worker 环境变量与 Cron Trigger 托管</p>
+                <h2>工作区隔离、公开状态页与免费额度保护</h2>
+                <p>当前工作区：{{ currentWorkspace.name }}</p>
               </div>
+              <button class="primary-button" @click="copyPublicLink">
+                复制公开状态页链接
+              </button>
             </div>
 
             <div class="table-wrap">
               <table>
                 <tbody>
                   <tr>
-                    <td><strong>自动巡检频率</strong></td>
-                    <td>每 5 分钟执行一次（Cron: */5 * * * *）</td>
+                    <td><strong>当前工作区名称</strong></td>
+                    <td>{{ currentWorkspace.name }}（ID: {{ currentWorkspace.id }}）</td>
                   </tr>
                   <tr>
-                    <td><strong>告警通知机制</strong></td>
-                    <td>状态发生“异常”或“恢复”时触发邮件发送（仅状态跃迁时发信）</td>
+                    <td><strong>对外公开状态页链接</strong></td>
+                    <td>
+                      <a :href="publicShareUrl" target="_blank" rel="noopener">{{ publicShareUrl }}</a>
+                    </td>
                   </tr>
                   <tr>
-                    <td><strong>后端与数据库</strong></td>
-                    <td>Cloudflare Workers + Cloudflare D1（免费额度内运行）</td>
+                    <td><strong>数据隔离机制</strong></td>
+                    <td>按工作区隔离监测目标与告警明细；新建工作区可设独立访问口令</td>
                   </tr>
                   <tr>
-                    <td><strong>前端托管</strong></td>
-                    <td>Cloudflare Pages（webguard-9rb.pages.dev）</td>
+                    <td><strong>免费额度与清理策略</strong></td>
+                    <td>每工作区上限 20 个站点；每次巡检自动清理 7 天前历史明细；每 5 分钟巡检一次</td>
                   </tr>
                 </tbody>
               </table>
@@ -597,7 +943,7 @@ onMounted(() => {
                 <span class="stat-icon blue">◎</span>
               </div>
               <div class="stat-number">{{ monitors.length }}</div>
-              <div class="stat-foot">数据库中登记的监测目标</div>
+              <div class="stat-foot">当前工作区登记的监测目标</div>
             </article>
 
             <article class="stat-card">
@@ -635,7 +981,7 @@ onMounted(() => {
               <div class="panel-header">
                 <div>
                   <h2>网站监测目标</h2>
-                  <p>数据来自 Cloudflare D1 数据库</p>
+                  <p>所属工作区：{{ currentWorkspace.name }}</p>
                 </div>
                 <button class="text-button" @click="activeNav = '网站监测'">
                   查看全部 →
@@ -697,7 +1043,7 @@ onMounted(() => {
 
                     <tr v-if="!monitors.length">
                       <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
-                        {{ loading ? '正在读取数据库…' : '暂无监测目标，请点击右上角添加' }}
+                        {{ loading ? '正在读取数据库…' : '当前工作区暂无监测目标，请点击右上角添加' }}
                       </td>
                     </tr>
                   </tbody>
@@ -714,7 +1060,7 @@ onMounted(() => {
               <div class="panel-header">
                 <div>
                   <h2>近期事件</h2>
-                  <p>根据告警记录与检测结果生成</p>
+                  <p>根据当前工作区告警与检测生成</p>
                 </div>
                 <span class="event-total">{{ events.length }} 条</span>
               </div>
@@ -743,7 +1089,7 @@ onMounted(() => {
               <div class="panel-header">
                 <div>
                   <h2>性能概览</h2>
-                  <p>响应时间统计功能将在下一阶段接入</p>
+                  <p>当前工作区响应时间汇总</p>
                 </div>
                 <span class="period-label">实时数据</span>
               </div>
@@ -751,7 +1097,7 @@ onMounted(() => {
               <div class="ssl-empty">
                 <div class="ssl-shield">↗</div>
                 <strong>当前平均响应时间：{{ averageLatency }}{{ averageLatency === '--' ? '' : ' ms' }}</strong>
-                <span>目前展示各监测目标最近一次检测结果，历史趋势图将在后续版本中接入。</span>
+                <span>支持多工作区独立统计，点击上方“打开公开状态页”可对外分享只读看板。</span>
               </div>
             </article>
 
@@ -780,12 +1126,59 @@ onMounted(() => {
       </div>
     </main>
 
+    <!-- 新建工作区弹窗 -->
+    <div v-if="showWorkspaceModal" class="modal-overlay" @click.self="showWorkspaceModal = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2>新建独立工作区</h2>
+            <p>创建隔离的监控分组与专属公开状态页</p>
+          </div>
+          <button class="close-button" @click="showWorkspaceModal = false">×</button>
+        </div>
+
+        <form @submit.prevent="createNewWorkspace">
+          <label for="ws-name">工作区名称</label>
+          <input
+            id="ws-name"
+            v-model="newWsName"
+            placeholder="例如：比赛演示组 / 客户项目 A"
+            required
+          />
+
+          <label for="ws-key">访问口令（可选，留空则无需口令）</label>
+          <input
+            id="ws-key"
+            v-model="newWsKey"
+            placeholder="设置后切换该工作区需输入此口令"
+          />
+
+          <label for="ws-slug">公开状态页短链接标识（可选，英文字母或数字）</label>
+          <input
+            id="ws-slug"
+            v-model="newWsSlug"
+            placeholder="例如：demo-team"
+          />
+
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" @click="showWorkspaceModal = false">
+              取消
+            </button>
+            <button type="submit" class="primary-button" :disabled="loading">
+              {{ loading ? '创建中…' : '创建工作区' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 添加监测目标弹窗 -->
     <div v-if="showAddModal" class="modal-overlay" @click.self="showAddModal = false">
       <div class="modal">
         <div class="modal-header">
           <div>
             <h2>添加监测目标</h2>
-            <p>登记需要监测的网站地址</p>
+            <p>将添加到当前工作区：{{ currentWorkspace.name }}</p>
           </div>
           <button class="close-button" @click="showAddModal = false">×</button>
         </div>
@@ -808,7 +1201,7 @@ onMounted(() => {
           />
 
           <p class="form-hint">
-            添加后将保存到云端数据库，并自动执行首次网络检测。
+            添加后将保存到当前工作区，并自动执行首次网络检测。
           </p>
 
           <div class="modal-actions">
@@ -823,6 +1216,7 @@ onMounted(() => {
       </div>
     </div>
 
+    <!-- 检测历史记录弹窗 -->
     <div
       v-if="showHistoryModal"
       class="modal-overlay"
