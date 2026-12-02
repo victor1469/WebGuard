@@ -21,6 +21,24 @@ const demoPresets = [
   { name: 'Bing 必应', url: 'https://www.bing.com' }
 ]
 
+const useCases = [
+  {
+    role: '个人站长 / 创作者',
+    pain: '博客、作品集或链接卡片突然打不开，访客反馈了才知道。',
+    solution: '5 分钟自动巡检 + 宕机/恢复邮件提醒，省心盯站。'
+  },
+  {
+    role: '副业店主 / 活动策划',
+    pain: '推广期或活动页访问卡顿、报错，直接影响转化与口碑。',
+    solution: '独立工作区 + 公开状态页链接，异常早知道、状态可对外展示。'
+  },
+  {
+    role: '非技术运营 / 比赛演示',
+    pain: '看不懂超时或状态码含义，复盘和汇报要手动整理数据。',
+    solution: '智能报错通俗解读 + 一键生成健康简报，减少排查与整理烦恼。'
+  }
+]
+
 const notice = ref('')
 const loading = ref(false)
 const monitors = ref([])
@@ -92,6 +110,45 @@ const averageLatency = computed(() => {
   return Math.round(values.reduce((a, b) => a + b, 0) / values.length)
 })
 
+const slowestMonitor = computed(() => {
+  const withLatency = monitors.value.filter(
+    item => typeof item.latencyMs === 'number' && Number.isFinite(item.latencyMs)
+  )
+  if (!withLatency.length) return null
+  return [...withLatency].sort((a, b) => b.latencyMs - a.latencyMs)[0]
+})
+
+const smartAdviceSummary = computed(() => {
+  if (!monitors.value.length) {
+    return '当前工作区还没有监测目标。建议先添加 1~3 个常用网址，开启自动巡检。'
+  }
+  if (openIncidentCount.value > 0) {
+    return `检测到 ${openIncidentCount.value} 个尚未恢复的异常事件。建议优先查看“异常记录”中的通俗诊断建议，确认目标站点是否可正常访问。`
+  }
+  if (slowestMonitor.value && slowestMonitor.value.latencyMs > 2000) {
+    return `整体状态平稳，但「${slowestMonitor.value.name}」响应延迟偏高（${slowestMonitor.value.latencyMs} ms），建议留意是否存在高峰期卡顿或网络绕行。`
+  }
+  return `当前工作区 ${monitors.value.length} 个目标运行平稳，平均响应 ${averageLatency.value}${averageLatency.value === '--' ? '' : ' ms'}，无需人工盯屏。`
+})
+
+const smartReportText = computed(() => {
+  const total = monitors.value.length
+  const ok = onlineCount.value
+  const rate = total > 0 ? `${((ok / total) * 100).toFixed(1)}%` : '--'
+  const slowestText = slowestMonitor.value
+    ? `${slowestMonitor.value.name}（${slowestMonitor.value.latencyMs} ms）`
+    : '无'
+
+  return [
+    `【WebGuard 健康简报 · ${currentWorkspace.value.name}】`,
+    `• 监测站点：正常 ${ok} / 总计 ${total}（可用率 ${rate}）`,
+    `• 平均延迟：${averageLatency.value}${averageLatency.value === '--' ? '' : ' ms'}｜最慢站点：${slowestText}`,
+    `• 未恢复异常：${openIncidentCount.value} 条`,
+    `• 智能建议：${smartAdviceSummary.value}`,
+    `• 公开状态页：${publicShareUrl.value}`
+  ].join('\n')
+})
+
 const events = computed(() => {
   if (alerts.value.length) {
     return alerts.value.slice(0, 5).map(item => ({
@@ -113,6 +170,26 @@ const events = computed(() => {
       time: formatTime(item.lastCheckedAt)
     }))
 })
+
+function diagnoseIssue(errorText = '', statusCode = null, eventType = 'down') {
+  if (eventType === 'recovery') {
+    return '智能提示：服务已恢复正常响应，当前无需额外处理。'
+  }
+  const err = String(errorText || '').toLowerCase()
+  if (err.includes('timed out') || err.includes('timeout')) {
+    return '智能提示：目标站点在规定时间内未响应，可能是源站卡顿、网络抖动或跨境访问慢，建议稍后再测并观察是否持续。'
+  }
+  if (err.includes('unable to connect')) {
+    return '智能提示：无法建立网络连接，可能是域名解析异常、目标服务器离线或连接被拒绝。'
+  }
+  if (typeof statusCode === 'number' && statusCode >= 500) {
+    return `智能提示：目标服务器返回 HTTP ${statusCode} 服务端错误，通常由对方网站内部故障或网关异常引起。`
+  }
+  if (typeof statusCode === 'number' && statusCode >= 400) {
+    return `智能提示：目标返回 HTTP ${statusCode}，可能是访问受限、链接失效或防爬虫/防火墙拦截，建议在浏览器打开核对。`
+  }
+  return '智能提示：检测到访问异常，建议点击对应站点“历史”查看近期波动情况。'
+}
 
 function formatMonitor(item) {
   return {
@@ -141,6 +218,11 @@ function formatEmailStatus(status) {
 function applyPreset(preset) {
   newName.value = preset.name
   newUrl.value = preset.url
+}
+
+function copySmartReport() {
+  navigator.clipboard?.writeText(smartReportText.value)
+  notice.value = '已复制智能健康简报，可直接粘贴分享或汇报'
 }
 
 async function apiRequest(path, options = {}, skipWorkspaceHeaders = false) {
@@ -392,7 +474,7 @@ async function checkMonitor(item, showNotice = true) {
     if (showNotice) {
       notice.value = data.available
         ? `检测完成：${item.name} 正常，响应时间 ${data.latencyMs} ms`
-        : `检测完成：${item.name} 无法访问`
+        : `检测完成：${item.name} 无法访问（${diagnoseIssue(data.error, data.statusCode, 'down')}）`
     }
 
     if (showHistoryModal.value && selectedMonitor.value?.id === item.id) {
@@ -570,7 +652,7 @@ onMounted(async () => {
         </div>
       </article>
 
-      <article class="panel monitor-panel">
+      <article class="panel monitor-panel" style="margin-bottom:20px">
         <div class="panel-header">
           <div>
             <h2>近期状态公告</h2>
@@ -605,6 +687,34 @@ onMounted(async () => {
                 <td colspan="4" style="text-align:center;color:#9ba5b4;padding:24px">
                   近期运行平稳，无异常通告
                 </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <!-- 公开状态页中的大众应用场景说明 -->
+      <article class="panel monitor-panel">
+        <div class="panel-header">
+          <div>
+            <h2>谁适合使用 WebGuard？常见应用需求</h2>
+            <p>面向个人创作者、小微业务与活动项目的零成本可用性守护</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>适用人群 / 场景</th>
+                <th>常见烦恼</th>
+                <th>WebGuard 应对方式</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="scene in useCases" :key="scene.role">
+                <td><strong>{{ scene.role }}</strong></td>
+                <td>{{ scene.pain }}</td>
+                <td>{{ scene.solution }}</td>
               </tr>
             </tbody>
           </table>
@@ -679,7 +789,7 @@ onMounted(async () => {
             <span>Cloudflare D1 · 数据隔离已启用</span>
           </div>
         </div>
-        <div class="sidebar-footer">WebGuard · Version 2.1</div>
+        <div class="sidebar-footer">WebGuard · Version 2.2</div>
       </div>
     </aside>
 
@@ -720,24 +830,27 @@ onMounted(async () => {
                   : activeNav === '网站监测'
                     ? '网站监测管理'
                     : activeNav === '系统设置'
-                      ? '系统设置与零成本架构说明'
+                      ? '系统设置、应用场景与零成本架构'
                       : '监测总览'
               }}
             </h1>
             <p>
               {{
                 activeNav === '异常记录'
-                  ? '查看当前工作区网站宕机、恢复事件以及邮件告警发送状态。'
+                  ? '查看当前工作区网站宕机、恢复事件、通俗故障提示以及邮件告警状态。'
                   : activeNav === '网站监测'
                     ? '集中管理当前工作区监测站点，支持手动检测、查看历史与删除。'
                     : activeNav === '系统设置'
-                      ? '查看工作区隔离信息、公开状态页地址、免费配额保护与产品架构亮点。'
-                      : '集中查看当前工作区网站运行状态，及时发现潜在服务异常。'
+                      ? '查看工作区隔离信息、公开状态页地址、大众应用场景与零成本架构说明。'
+                      : '集中查看当前工作区网站运行状态，搭配智能辅助减少盯屏与排查烦恼。'
               }}
             </p>
           </div>
 
           <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button class="secondary-button" @click="copySmartReport">
+              复制健康简报
+            </button>
             <button class="secondary-button" @click="refreshAll" :disabled="loading">
               {{ loading ? '加载中…' : '↻ 刷新数据' }}
             </button>
@@ -757,7 +870,7 @@ onMounted(async () => {
           <article class="panel monitor-panel">
             <div class="panel-header">
               <div>
-                <h2>告警事件明细</h2>
+                <h2>告警事件明细与智能诊断</h2>
                 <p>当前工作区 · {{ currentWorkspace.name }}（最新 50 条）</p>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -779,7 +892,7 @@ onMounted(async () => {
                   <tr>
                     <th>事件类型</th>
                     <th>监测目标</th>
-                    <th>说明 / 错误</th>
+                    <th>说明 / 智能排查提示</th>
                     <th>邮件状态</th>
                     <th>触发时间</th>
                     <th>恢复时间</th>
@@ -805,6 +918,9 @@ onMounted(async () => {
 
                     <td>
                       <div>{{ alert.message }}</div>
+                      <div class="target-url" style="color:#4a5568;margin-top:4px">
+                        {{ diagnoseIssue(alert.error, alert.statusCode, alert.eventType) }}
+                      </div>
                       <div v-if="alert.emailError" class="target-url" style="color:#d45b5b">
                         邮件错误：{{ alert.emailError }}
                       </div>
@@ -936,7 +1052,35 @@ onMounted(async () => {
                   </tr>
                   <tr>
                     <td><strong>免费额度与清理策略</strong></td>
-                    <td>每工作区上限 20 个站点；每次巡检自动清理 7 天前历史明细；每 5 分钟巡检一次</td>
+                    <td>每工作区上限 20 个站点；每次巡检自动清理 7 天前历史明细；手动检测 15 秒冷却防刷</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="panel monitor-panel" style="margin-bottom:20px">
+            <div class="panel-header">
+              <div>
+                <h2>普罗大众应用场景与需求应对</h2>
+                <p>帮助普通创作者、小微业务与活动项目减少盯屏与排查烦恼</p>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>典型用户 / 场景</th>
+                    <th>核心需求与烦恼</th>
+                    <th>WebGuard 智能辅助应对</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="scene in useCases" :key="scene.role">
+                    <td><strong>{{ scene.role }}</strong></td>
+                    <td>{{ scene.pain }}</td>
+                    <td>{{ scene.solution }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -1093,7 +1237,7 @@ onMounted(async () => {
 
               <div class="panel-note">
                 <span>ⓘ</span>
-                网站状态、响应时间和监测目标均来自实际 API 与数据库。
+                {{ smartAdviceSummary }}
               </div>
             </article>
 
@@ -1129,202 +1273,15 @@ onMounted(async () => {
             <article class="panel performance-panel">
               <div class="panel-header">
                 <div>
-                  <h2>性能概览</h2>
-                  <p>当前工作区响应时间汇总</p>
+                  <h2>智能体检与简报助手</h2>
+                  <p>自动提炼当前工作区状态，减少人工汇总烦恼</p>
                 </div>
-                <span class="period-label">实时数据</span>
+                <button class="text-button" @click="copySmartReport">复制简报</button>
               </div>
 
               <div class="ssl-empty">
                 <div class="ssl-shield">↗</div>
-                <strong>当前平均响应时间：{{ averageLatency }}{{ averageLatency === '--' ? '' : ' ms' }}</strong>
-                <span>支持多工作区独立统计，点击上方“打开公开状态页”可对外分享只读看板。</span>
-              </div>
-            </article>
-
-            <article class="panel ssl-panel">
-              <div class="panel-header">
-                <div>
-                  <h2>SSL 证书状态</h2>
-                  <p>证书有效期监测模块</p>
-                </div>
-                <span class="ssl-icon">◇</span>
-              </div>
-
-              <div class="ssl-empty">
-                <div class="ssl-shield">✓</div>
-                <strong>等待接入证书检测</strong>
-                <span>接入监测服务后，将展示证书有效期及到期提醒。</span>
-              </div>
-            </article>
-          </section>
-        </template>
-
-        <footer class="page-footer">
-          <span>© 2026 WebGuard. All rights reserved.</span>
-          <span>轻量级网站监测与智能运维平台</span>
-        </footer>
-      </div>
-    </main>
-
-    <!-- 新建工作区弹窗 -->
-    <div v-if="showWorkspaceModal" class="modal-overlay" @click.self="showWorkspaceModal = false">
-      <div class="modal">
-        <div class="modal-header">
-          <div>
-            <h2>新建独立工作区</h2>
-            <p>创建隔离的监控分组与专属公开状态页</p>
-          </div>
-          <button class="close-button" @click="showWorkspaceModal = false">×</button>
-        </div>
-
-        <form @submit.prevent="createNewWorkspace">
-          <label for="ws-name">工作区名称</label>
-          <input
-            id="ws-name"
-            v-model="newWsName"
-            placeholder="例如：比赛演示组 / 客户项目 A"
-            required
-          />
-
-          <label for="ws-key">访问口令（可选，留空则无需口令）</label>
-          <input
-            id="ws-key"
-            v-model="newWsKey"
-            placeholder="设置后切换该工作区需输入此口令"
-          />
-
-          <label for="ws-slug">公开状态页短链接标识（可选，英文字母或数字）</label>
-          <input
-            id="ws-slug"
-            v-model="newWsSlug"
-            placeholder="例如：demo-team"
-          />
-
-          <div class="modal-actions">
-            <button type="button" class="secondary-button" @click="showWorkspaceModal = false">
-              取消
-            </button>
-            <button type="submit" class="primary-button" :disabled="loading">
-              {{ loading ? '创建中…' : '创建工作区' }}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-
-    <!-- 添加监测目标弹窗 -->
-    <div v-if="showAddModal" class="modal-overlay" @click.self="showAddModal = false">
-      <div class="modal">
-        <div class="modal-header">
-          <div>
-            <h2>添加监测目标</h2>
-            <p>将添加到当前工作区：{{ currentWorkspace.name }}</p>
-          </div>
-          <button class="close-button" @click="showAddModal = false">×</button>
-        </div>
-
-        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
-          <button
-            v-for="preset in demoPresets"
-            :key="preset.url"
-            type="button"
-            class="text-button"
-            @click="applyPreset(preset)"
-          >
-            + 填入 {{ preset.name }}
-          </button>
-        </div>
-
-        <form @submit.prevent="addMonitor">
-          <label for="monitor-name">网站名称</label>
-          <input
-            id="monitor-name"
-            v-model="newName"
-            placeholder="例如：公司官方网站"
-            required
-          />
-
-          <label for="monitor-url">网站 URL</label>
-          <input
-            id="monitor-url"
-            v-model="newUrl"
-            placeholder="https://example.com"
-            required
-          />
-
-          <p class="form-hint">
-            添加后将保存到当前工作区，并自动执行首次网络检测。
-          </p>
-
-          <div class="modal-actions">
-            <button type="button" class="secondary-button" @click="showAddModal = false">
-              取消
-            </button>
-            <button type="submit" class="primary-button" :disabled="loading">
-              {{ loading ? '处理中…' : '添加并检测' }}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-
-    <!-- 检测历史记录弹窗 -->
-    <div
-      v-if="showHistoryModal"
-      class="modal-overlay"
-      @click.self="showHistoryModal = false"
-    >
-      <div class="modal" style="width:min(100%,760px);max-height:85vh;overflow:auto">
-        <div class="modal-header">
-          <div>
-            <h2>检测历史记录</h2>
-            <p>{{ selectedMonitor?.name }} · {{ selectedMonitor?.url }}</p>
-          </div>
-          <button class="close-button" @click="showHistoryModal = false">×</button>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>检测时间</th>
-                <th>检测结果</th>
-                <th>HTTP 状态码</th>
-                <th>响应时间</th>
-                <th>错误信息</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="record in historyRecords" :key="record.id">
-                <td>{{ formatTime(record.checkedAt) }}</td>
-                <td>
-                  <span
-                    class="status-pill"
-                    :class="record.available ? 'status-ok' : 'status-pending'"
-                  >
-                    {{ record.available ? '正常' : '异常' }}
-                  </span>
-                </td>
-                <td>{{ record.statusCode ?? '--' }}</td>
-                <td>{{ record.latencyMs == null ? '--' : `${record.latencyMs} ms` }}</td>
-                <td>{{ record.error || '--' }}</td>
-              </tr>
-              <tr v-if="!historyRecords.length">
-                <td colspan="5" style="text-align:center;color:#9ba5b4;padding:25px">
-                  暂无历史记录
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="modal-actions" style="margin-top:20px">
-          <button class="secondary-button" @click="showHistoryModal = false">
-            关闭
-          </button>
-        </div>
-      </div>
-    </div>
-  </div>
-</template>
+                <strong>{{ smartAdviceSummary }}</strong>
+                <span>
+                  最慢站点：{{ slowestMonitor ? `${slowestMonitor.name}（${slowestMonitor.latencyMs} ms）` : '暂无数据' }}
+                </span>
