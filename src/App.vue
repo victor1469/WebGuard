@@ -1285,3 +1285,199 @@ onMounted(async () => {
                 <span>
                   最慢站点：{{ slowestMonitor ? `${slowestMonitor.name}（${slowestMonitor.latencyMs} ms）` : '暂无数据' }}
                 </span>
+              </div>
+            </article>
+
+            <article class="panel ssl-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>大众使用场景速览</h2>
+                  <p>普罗大众怎么用 WebGuard 解决烦恼</p>
+                </div>
+                <span class="ssl-icon">◇</span>
+              </div>
+
+              <div class="ssl-empty">
+                <div class="ssl-shield">✓</div>
+                <strong>个人站点 · 副业活动 · 对外状态页</strong>
+                <span>
+                  无需服务器与运维基础，自动巡检 + 邮件提醒 + 可分享状态页，更多场景详见“系统设置”。
+                </span>
+              </div>
+            </article>
+          </section>
+        </template>
+
+        <footer class="page-footer">
+          <span>© 2026 WebGuard. All rights reserved.</span>
+          <span>轻量级网站监测与智能运维平台</span>
+        </footer>
+      </div>
+    </main>
+
+    <!-- 新建工作区弹窗 -->
+    <div v-if="showWorkspaceModal" class="modal-overlay" @click.self="showWorkspaceModal = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2>新建独立工作区</h2>
+            <p>创建隔离的监控分组与专属公开状态页</p>
+          </div>
+          <button class="close-button" @click="showWorkspaceModal = false">×</button>
+        </div>
+
+        <form @submit.prevent="createNewWorkspace">
+          <label for="ws-name">工作区名称</label>
+          <input
+            id="ws-name"
+            v-model="newWsName"
+            placeholder="例如：比赛演示组 / 客户项目 A"
+            required
+          />
+
+          <label for="ws-key">访问口令（可选，留空则无需口令）</label>
+          <input
+            id="ws-key"
+            v-model="newWsKey"
+            placeholder="设置后切换该工作区需输入此口令"
+          />
+
+          <label for="ws-slug">公开状态页短链接标识（可选，英文字母或数字）</label>
+          <input
+            id="ws-slug"
+            v-model="newWsSlug"
+            placeholder="例如：demo-team"
+          />
+
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" @click="showWorkspaceModal = false">
+              取消
+            </button>
+            <button type="submit" class="primary-button" :disabled="loading">
+              {{ loading ? '创建中…' : '创建工作区' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 添加监测目标弹窗 -->
+    <div v-if="showAddModal" class="modal-overlay" @click.self="showAddModal = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2>添加监测目标</h2>
+            <p>将添加到当前工作区：{{ currentWorkspace.name }}</p>
+          </div>
+          <button class="close-button" @click="showAddModal = false">×</button>
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+          <button
+            v-for="preset in demoPresets"
+            :key="preset.url"
+            type="button"
+            class="text-button"
+            @click="applyPreset(preset)"
+          >
+            + 填入 {{ preset.name }}
+          </button>
+        </div>
+
+        <form @submit.prevent="addMonitor">
+          <label for="monitor-name">网站名称</label>
+          <input
+            id="monitor-name"
+            v-model="newName"
+            placeholder="例如：公司官方网站"
+            required
+          />
+
+          <label for="monitor-url">网站 URL</label>
+          <input
+            id="monitor-url"
+            v-model="newUrl"
+            placeholder="https://example.com"
+            required
+          />
+
+          <p class="form-hint">
+            添加后将保存到当前工作区，并自动执行首次网络检测。
+          </p>
+
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" @click="showAddModal = false">
+              取消
+            </button>
+            <button type="submit" class="primary-button" :disabled="loading">
+              {{ loading ? '处理中…' : '添加并检测' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 检测历史记录弹窗 -->
+    <div
+      v-if="showHistoryModal"
+      class="modal-overlay"
+      @click.self="showHistoryModal = false"
+    >
+      <div class="modal" style="width:min(100%,820px);max-height:85vh;overflow:auto">
+        <div class="modal-header">
+          <div>
+            <h2>检测历史记录与智能解读</h2>
+            <p>{{ selectedMonitor?.name }} · {{ selectedMonitor?.url }}</p>
+          </div>
+          <button class="close-button" @click="showHistoryModal = false">×</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>检测时间</th>
+                <th>检测结果</th>
+                <th>HTTP 状态码</th>
+                <th>响应时间</th>
+                <th>错误信息 / 智能解读</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="record in historyRecords" :key="record.id">
+                <td>{{ formatTime(record.checkedAt) }}</td>
+                <td>
+                  <span
+                    class="status-pill"
+                    :class="record.available ? 'status-ok' : 'status-pending'"
+                  >
+                    {{ record.available ? '正常' : '异常' }}
+                  </span>
+                </td>
+                <td>{{ record.statusCode ?? '--' }}</td>
+                <td>{{ record.latencyMs == null ? '--' : `${record.latencyMs} ms` }}</td>
+                <td>
+                  <div>{{ record.error || '--' }}</div>
+                  <div v-if="!record.available" class="target-url" style="color:#4a5568;margin-top:3px">
+                    {{ diagnoseIssue(record.error, record.statusCode, 'down') }}
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!historyRecords.length">
+                <td colspan="5" style="text-align:center;color:#9ba5b4;padding:25px">
+                  暂无历史记录
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="modal-actions" style="margin-top:20px">
+          <button class="secondary-button" @click="showHistoryModal = false">
+            关闭
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
