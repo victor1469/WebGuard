@@ -15,6 +15,12 @@ const newWsName = ref('')
 const newWsKey = ref('')
 const newWsSlug = ref('')
 
+const demoPresets = [
+  { name: 'Cloudflare 官网', url: 'https://www.cloudflare.com' },
+  { name: 'GitHub', url: 'https://github.com' },
+  { name: 'Bing 必应', url: 'https://www.bing.com' }
+]
+
 const notice = ref('')
 const loading = ref(false)
 const monitors = ref([])
@@ -31,7 +37,6 @@ const workspaceKeys = ref(
   JSON.parse(localStorage.getItem('wg_workspace_keys') || '{}')
 )
 
-// 公开状态页模式（通过 URL 参数 ?status=xxx 进入）
 const publicSlugParam = ref(
   new URLSearchParams(window.location.search).get('status') || ''
 )
@@ -131,6 +136,11 @@ function formatEmailStatus(status) {
   if (status === 'failed') return '发送失败'
   if (status === 'pending') return '待发送'
   return '未触发'
+}
+
+function applyPreset(preset) {
+  newName.value = preset.name
+  newUrl.value = preset.url
 }
 
 async function apiRequest(path, options = {}, skipWorkspaceHeaders = false) {
@@ -469,13 +479,13 @@ onMounted(async () => {
 </script>
 
 <template>
-  <!-- 公开只读状态页（无需登录，适合比赛展示/对外分享） -->
-  <div v-if="isPublicView" class="page-container" style="max-width:960px;margin:0 auto;padding:32px 20px">
+  <!-- 公开只读状态页 -->
+  <div v-if="isPublicView" class="page-container" style="max-width:1020px;margin:0 auto;padding:32px 20px">
     <section class="welcome-section">
       <div>
         <div class="eyebrow">WEBGUARD PUBLIC STATUS PAGE</div>
         <h1>{{ publicData?.workspace?.name || '系统运行状态' }}</h1>
-        <p>对外公开只读服务状态看板 · 每 5 分钟自动更新</p>
+        <p>对外公开只读服务状态看板 · 每 5 分钟自动巡检更新</p>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <button class="secondary-button" @click="loadPublicStatus" :disabled="loading">
@@ -492,16 +502,16 @@ onMounted(async () => {
     </div>
 
     <template v-else-if="publicData">
-      <section class="stats-grid">
+      <section class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
         <article class="stat-card">
           <div class="stat-top"><span>整体服务状态</span></div>
           <div class="stat-number" style="font-size:22px">{{ publicData.summary.overallStatus }}</div>
           <div class="stat-foot">更新于 {{ formatTime(publicData.generatedAt) }}</div>
         </article>
         <article class="stat-card">
-          <div class="stat-top"><span>公开监测服务数</span></div>
-          <div class="stat-number">{{ publicData.summary.total }}</div>
-          <div class="stat-foot">当前工作区登记的公开服务</div>
+          <div class="stat-top"><span>当前可用率</span></div>
+          <div class="stat-number" style="font-size:22px">{{ publicData.summary.availabilityRate }}</div>
+          <div class="stat-foot">正常 {{ publicData.summary.healthy }} / 总计 {{ publicData.summary.total }}</div>
         </article>
         <article class="stat-card">
           <div class="stat-top"><span>运行正常</span></div>
@@ -614,7 +624,6 @@ onMounted(async () => {
         </div>
       </div>
 
-      <!-- 工作区切换与隔离区 -->
       <div style="padding:0 14px 12px">
         <div class="nav-caption" style="padding-left:0;margin-bottom:6px">当前工作区（数据隔离）</div>
         <select
@@ -670,7 +679,7 @@ onMounted(async () => {
             <span>Cloudflare D1 · 数据隔离已启用</span>
           </div>
         </div>
-        <div class="sidebar-footer">WebGuard · Version 2.0</div>
+        <div class="sidebar-footer">WebGuard · Version 2.1</div>
       </div>
     </aside>
 
@@ -711,7 +720,7 @@ onMounted(async () => {
                   : activeNav === '网站监测'
                     ? '网站监测管理'
                     : activeNav === '系统设置'
-                      ? '系统与公开状态页设置'
+                      ? '系统设置与零成本架构说明'
                       : '监测总览'
               }}
             </h1>
@@ -722,7 +731,7 @@ onMounted(async () => {
                   : activeNav === '网站监测'
                     ? '集中管理当前工作区监测站点，支持手动检测、查看历史与删除。'
                     : activeNav === '系统设置'
-                      ? '查看工作区隔离信息、公开状态页地址与零成本配额保护策略。'
+                      ? '查看工作区隔离信息、公开状态页地址、免费配额保护与产品架构亮点。'
                       : '集中查看当前工作区网站运行状态，及时发现潜在服务异常。'
               }}
             </p>
@@ -897,10 +906,10 @@ onMounted(async () => {
         </template>
 
         <template v-else-if="activeNav === '系统设置'">
-          <article class="panel monitor-panel">
+          <article class="panel monitor-panel" style="margin-bottom:20px">
             <div class="panel-header">
               <div>
-                <h2>工作区隔离、公开状态页与免费额度保护</h2>
+                <h2>工作区隔离与公开状态页</h2>
                 <p>当前工作区：{{ currentWorkspace.name }}</p>
               </div>
               <button class="primary-button" @click="copyPublicLink">
@@ -928,6 +937,38 @@ onMounted(async () => {
                   <tr>
                     <td><strong>免费额度与清理策略</strong></td>
                     <td>每工作区上限 20 个站点；每次巡检自动清理 7 天前历史明细；每 5 分钟巡检一次</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="panel monitor-panel">
+            <div class="panel-header">
+              <div>
+                <h2>零成本云原生架构说明</h2>
+                <p>纯免费层 Serverless 方案，无需本地服务器或付费域名</p>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <tbody>
+                  <tr>
+                    <td><strong>边缘计算与定时巡检</strong></td>
+                    <td>Cloudflare Workers + Cron Triggers（每 5 分钟自动探测可用性与延迟）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>关系型数据存储</strong></td>
+                    <td>Cloudflare D1（存储工作区、监测目标、检测历史明细与异常/恢复事件，自动清理 7 天前明细）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>前端托管与公开看板</strong></td>
+                    <td>Cloudflare Pages + Vue 3（支持多工作区切换/口令隔离与只读公开状态页分享）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>状态跃迁邮件通知</strong></td>
+                    <td>Resend 免费层（仅在异常触发或恢复正常时通知，避免日常无意义邮件打扰）</td>
                   </tr>
                 </tbody>
               </table>
@@ -1181,6 +1222,18 @@ onMounted(async () => {
             <p>将添加到当前工作区：{{ currentWorkspace.name }}</p>
           </div>
           <button class="close-button" @click="showAddModal = false">×</button>
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+          <button
+            v-for="preset in demoPresets"
+            :key="preset.url"
+            type="button"
+            class="text-button"
+            @click="applyPreset(preset)"
+          >
+            + 填入 {{ preset.name }}
+          </button>
         </div>
 
         <form @submit.prevent="addMonitor">
