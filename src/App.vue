@@ -13,8 +13,8 @@ const showWorkspaceModal = ref(false)
 
 const newUrl = ref('')
 const newName = ref('')
+const newTimeoutSec = ref(8)
 const newAutoRetry = ref(true)
-const newSlowThreshold = ref(2000)
 
 const newWsName = ref('')
 const newWsKey = ref('')
@@ -25,8 +25,8 @@ const apiUrl = ref('')
 const apiMethod = ref('GET')
 const apiExpectedStatus = ref(200)
 const apiKeyword = ref('')
+const apiTimeoutSec = ref(8)
 const apiAutoRetry = ref(true)
-const apiSlowThreshold = ref(2000)
 
 const sslName = ref('')
 const sslDomain = ref('')
@@ -41,12 +41,12 @@ const useCases = [
   {
     role: '个人站长 / 创作者',
     pain: '博客、作品集或链接卡片突然打不开，访客反馈了才知道。',
-    solution: '5 分钟自动巡检 + 异常自动复测防抖 + 宕机/恢复邮件提醒。'
+    solution: '5 分钟自动巡检 + 失败自动重试 + 邮件提醒，省心盯站。'
   },
   {
     role: '副业店主 / 活动策划',
     pain: '推广期或活动页访问卡顿、报错，直接影响转化与口碑。',
-    solution: '独立工作区 + 慢响应警戒线提示 + 公开状态页链接对外展示。'
+    solution: '独立工作区 + 公开状态页链接，支持按站点调整超时容忍度。'
   },
   {
     role: '非技术运营 / 比赛演示',
@@ -150,11 +150,8 @@ const smartAdviceSummary = computed(() => {
   if (openIncidentCount.value > 0) {
     return `检测到 ${openIncidentCount.value} 个尚未恢复的异常事件。建议优先查看“异常记录”中的通俗诊断建议，确认目标站点是否可正常访问。`
   }
-  if (slowestMonitor.value) {
-    const threshold = slowestMonitor.value.slowThresholdMs || 2000
-    if (slowestMonitor.value.latencyMs > threshold) {
-      return `整体状态平稳，但「${slowestMonitor.value.name}」响应延迟（${slowestMonitor.value.latencyMs} ms）已超过警戒线（${threshold} ms），建议留意是否存在高峰期卡顿或网络绕行。`
-    }
+  if (slowestMonitor.value && slowestMonitor.value.latencyMs > 2000) {
+    return `整体状态平稳，但「${slowestMonitor.value.name}」响应延迟偏高（${slowestMonitor.value.latencyMs} ms），可适当调高其超时阈值观察。`
   }
   return `当前工作区 ${monitors.value.length} 个目标运行平稳，平均响应 ${averageLatency.value}${averageLatency.value === '--' ? '' : ' ms'}，无需人工盯屏。`
 })
@@ -201,20 +198,13 @@ const events = computed(() => {
     }))
 })
 
-function isSlowItem(item) {
-  if (item.paused) return false
-  if (typeof item.latencyMs !== 'number' || !Number.isFinite(item.latencyMs)) return false
-  const threshold = Number(item.slowThresholdMs || 2000)
-  return item.latencyMs > threshold
-}
-
 function diagnoseIssue(errorText = '', statusCode = null, eventType = 'down') {
   if (eventType === 'recovery') {
     return '智能提示：服务已恢复正常响应，当前无需额外处理。'
   }
   const err = String(errorText || '').toLowerCase()
   if (err.includes('timed out') || err.includes('timeout')) {
-    return '智能提示：目标站点在规定时间内未响应，可能是源站卡顿、网络抖动或跨境访问慢，建议稍后再测并观察是否持续。'
+    return '智能提示：目标站点在规定时间内未响应，可能是源站卡顿或超时阈值偏短，建议适当调大超时秒数并观察。'
   }
   if (err.includes('unable to connect')) {
     return '智能提示：无法建立网络连接，可能是域名解析异常、目标服务器离线或连接被拒绝。'
@@ -230,14 +220,13 @@ function diagnoseIssue(errorText = '', statusCode = null, eventType = 'down') {
 
 function formatMonitor(item) {
   const paused = Boolean(item.paused)
-  const slowThresholdMs = Number(item.slowThresholdMs || 2000)
-  const isSlow = !paused && typeof item.latencyMs === 'number' && item.latencyMs > slowThresholdMs
+  const timeoutSec = Math.round((Number(item.timeoutMs) || 8000) / 1000)
+  const autoRetry = item.autoRetry === undefined ? true : Boolean(item.autoRetry)
   return {
     ...item,
     paused,
-    autoRetry: item.autoRetry === undefined ? true : Boolean(item.autoRetry),
-    slowThresholdMs,
-    isSlow,
+    timeoutSec,
+    autoRetry,
     status: paused ? '已暂停' : (
       item.status === '正常' ? '正常' :
       item.status === '异常' ? '异常' : '待检测'
@@ -429,7 +418,11 @@ async function loadMonitors(showMessage = false) {
 async function loadApiMonitors(showMessage = false) {
   try {
     const data = await apiRequest('/api/api-monitors')
-    apiMonitors.value = data.monitors || []
+    apiMonitors.value = (data.monitors || []).map(m => ({
+      ...m,
+      timeoutSec: Math.round((Number(m.timeoutMs) || 8000) / 1000),
+      autoRetry: m.autoRetry === undefined ? true : Boolean(m.autoRetry)
+    }))
     if (showMessage) {
       notice.value = `已加载 ${apiMonitors.value.length} 个 API 监测目标`
     }
@@ -483,6 +476,8 @@ async function addMonitor() {
     return
   }
 
+  const timeoutMs = Math.min(Math.max(Number(newTimeoutSec.value) || 8, 3), 15) * 1000
+
   loading.value = true
   try {
     const created = await apiRequest('/api/monitors', {
@@ -490,8 +485,8 @@ async function addMonitor() {
       body: JSON.stringify({
         name,
         url,
-        autoRetry: Boolean(newAutoRetry.value),
-        slowThresholdMs: Number(newSlowThreshold.value || 2000)
+        timeoutMs,
+        autoRetry: Boolean(newAutoRetry.value)
       })
     })
     const monitor = created.monitor
@@ -499,8 +494,8 @@ async function addMonitor() {
     showAddModal.value = false
     newName.value = ''
     newUrl.value = ''
+    newTimeoutSec.value = 8
     newAutoRetry.value = true
-    newSlowThreshold.value = 2000
     await Promise.all([loadMonitors(), loadAlerts()])
     await checkMonitor(monitor, false)
   } catch (error) {
@@ -541,7 +536,7 @@ async function checkMonitor(item, showNotice = true) {
     await Promise.all([loadMonitors(), loadAlerts()])
 
     if (showNotice) {
-      const retryTip = data.retried ? '（已自动复测确认）' : ''
+      const retryTip = data.retried ? '（已自动重连确认）' : ''
       notice.value = data.available
         ? `检测完成：${item.name} 正常，响应时间 ${data.latencyMs} ms${retryTip}`
         : `检测完成：${item.name} 无法访问${retryTip}（${diagnoseIssue(data.error, data.statusCode, 'down')}）`
@@ -585,6 +580,8 @@ async function addApiMonitor() {
     return
   }
 
+  const timeoutMs = Math.min(Math.max(Number(apiTimeoutSec.value) || 8, 3), 15) * 1000
+
   loading.value = true
   try {
     const res = await apiRequest('/api/api-monitors', {
@@ -595,8 +592,8 @@ async function addApiMonitor() {
         method: apiMethod.value,
         expectedStatus: Number(apiExpectedStatus.value || 200),
         keyword: apiKeyword.value.trim(),
-        autoRetry: Boolean(apiAutoRetry.value),
-        slowThresholdMs: Number(apiSlowThreshold.value || 2000)
+        timeoutMs,
+        autoRetry: Boolean(apiAutoRetry.value)
       })
     })
     showAddApiModal.value = false
@@ -605,8 +602,8 @@ async function addApiMonitor() {
     apiMethod.value = 'GET'
     apiExpectedStatus.value = 200
     apiKeyword.value = ''
+    apiTimeoutSec.value = 8
     apiAutoRetry.value = true
-    apiSlowThreshold.value = 2000
     await loadApiMonitors()
     if (res.monitor) {
       await checkApiMonitor(res.monitor, true)
@@ -645,9 +642,10 @@ async function checkApiMonitor(item, showNotice = true) {
     await loadApiMonitors()
     if (showNotice) {
       const m = data.monitor
+      const retryTip = data.retried ? '（已自动重连确认）' : ''
       notice.value = data.available
-        ? `API 检测正常：${m.name}（HTTP ${m.statusCode}，${m.latencyMs} ms）`
-        : `API 检测异常：${m.name}（${m.error || '请求未通过'}）`
+        ? `API 检测正常：${m.name}（HTTP ${m.statusCode}，${m.latencyMs} ms）${retryTip}`
+        : `API 检测异常：${m.name}（${m.error || '请求未通过'}）${retryTip}`
     }
   } catch (error) {
     notice.value = `API 检测失败：${error.message}`
@@ -1103,10 +1101,997 @@ onMounted(async () => {
                 activeNav === '异常记录'
                   ? '查看当前工作区网站宕机、恢复事件、通俗故障提示以及邮件告警状态。'
                   : activeNav === '网站监测'
-                    ? '集中管理当前工作区监测站点，支持异常自动复测、慢响应提醒、暂停/启用与删除。'
+                    ? '集中管理当前工作区监测站点，支持自定义超时、失败自动重试、暂停/启用、手动检测与删除。'
                     : activeNav === 'API 监测'
-                      ? '支持状态码与响应关键字校验，支持异常自动复测、慢响应提醒与暂停/启用。'
+                      ? '支持状态码与关键字校验、超时设置、失败自动重试与定时自动巡检。'
                       : activeNav === 'SSL 证书'
                         ? '自动检测 HTTPS 连通性与证书剩余有效期，支持暂停/启用与到期提醒。'
                         : activeNav === '系统设置'
-                          ?
+                          ? '查看工作区隔离信息、公开状态页地址、大众应用场景与零成本架构说明。'
+                          : '集中查看当前工作区网站运行状态，搭配自动重试与智能简报减少盯屏烦恼。'
+              }}
+            </p>
+          </div>
+
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button class="secondary-button" @click="copySmartReport">
+              复制健康简报
+            </button>
+            <button class="secondary-button" @click="refreshAll" :disabled="loading">
+              {{ loading ? '加载中…' : '↻ 刷新数据' }}
+            </button>
+            <button
+              v-if="activeNav === 'API 监测'"
+              class="primary-button"
+              @click="showAddApiModal = true"
+            >
+              <span>＋</span>
+              添加 API 监测
+            </button>
+            <button
+              v-else-if="activeNav === 'SSL 证书'"
+              class="primary-button"
+              @click="showAddSslModal = true"
+            >
+              <span>＋</span>
+              添加 SSL 域名
+            </button>
+            <button
+              v-else
+              class="primary-button"
+              @click="showAddModal = true"
+            >
+              <span>＋</span>
+              添加监测目标
+            </button>
+          </div>
+        </section>
+
+        <div v-if="notice" class="notice">
+          <span>{{ notice }}</span>
+          <button @click="notice = ''">×</button>
+        </div>
+
+        <!-- API 监测视图 -->
+        <template v-if="activeNav === 'API 监测'">
+          <article class="panel monitor-panel">
+            <div class="panel-header">
+              <div>
+                <h2>API 接口监测列表</h2>
+                <p>当前工作区共 {{ apiMonitors.length }} 个接口（含每 5 分钟自动巡检）</p>
+              </div>
+              <button class="primary-button" @click="showAddApiModal = true">
+                ＋ 添加 API 监测
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>接口名称与地址</th>
+                    <th>规则与策略</th>
+                    <th>状态</th>
+                    <th>状态码 / 延迟</th>
+                    <th>说明</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="api in apiMonitors" :key="api.id">
+                    <td>
+                      <div class="target-name">{{ api.name }}</div>
+                      <div class="target-url">{{ api.url }}</div>
+                    </td>
+                    <td>
+                      <div>{{ api.method }} · 期望 {{ api.expectedStatus }} · 超时 {{ api.timeoutSec || 8 }}s</div>
+                      <div class="target-url">
+                        关键字：{{ api.keyword ? `包含「${api.keyword}」` : '无' }} · 重试：{{ api.autoRetry ? '开启' : '关闭' }}
+                      </div>
+                    </td>
+                    <td>
+                      <span
+                        class="status-pill"
+                        :class="!api.paused && api.status === '正常' ? 'status-ok' : 'status-pending'"
+                      >
+                        <span class="status-dot"></span>
+                        {{ api.paused ? '已暂停' : api.status }}
+                      </span>
+                    </td>
+                    <td class="numeric">
+                      {{ api.statusCode ?? '--' }} / {{ api.latencyMs == null ? '--' : `${api.latencyMs} ms` }}
+                    </td>
+                    <td>{{ api.paused ? '维护暂停中' : (api.error || '响应符合预期') }}</td>
+                    <td>
+                      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                        <button
+                          class="text-button"
+                          :disabled="busyIds.includes(api.id) || api.paused"
+                          @click="checkApiMonitor(api)"
+                        >
+                          {{ busyIds.includes(api.id) ? '检测中…' : '检测' }}
+                        </button>
+                        <button
+                          class="text-button"
+                          :disabled="busyIds.includes(api.id)"
+                          @click="toggleApiMonitor(api)"
+                        >
+                          {{ api.paused ? '启用' : '暂停' }}
+                        </button>
+                        <button
+                          class="text-button"
+                          style="color:#d45b5b"
+                          @click="deleteApiMonitor(api)"
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr v-if="!apiMonitors.length">
+                    <td colspan="6" style="text-align:center;color:#9ba5b4;padding:30px">
+                      当前工作区暂无 API 监测目标，点击右上角“添加 API 监测”开始
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </template>
+
+        <!-- SSL 证书监测视图 -->
+        <template v-else-if="activeNav === 'SSL 证书'">
+          <article class="panel monitor-panel">
+            <div class="panel-header">
+              <div>
+                <h2>SSL 证书有效期监测</h2>
+                <p>当前工作区共 {{ sslMonitors.length }} 个域名（≤ 14 天提示即将到期）</p>
+              </div>
+              <button class="primary-button" @click="showAddSslModal = true">
+                ＋ 添加 SSL 域名
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>名称与域名</th>
+                    <th>证书状态</th>
+                    <th>剩余天数</th>
+                    <th>到期时间 / 签发信息</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="ssl in sslMonitors" :key="ssl.id">
+                    <td>
+                      <div class="target-name">{{ ssl.name }}</div>
+                      <div class="target-url">https://{{ ssl.domain }}</div>
+                    </td>
+                    <td>
+                      <span
+                        class="status-pill"
+                        :class="!ssl.paused && ssl.status === '正常' ? 'status-ok' : 'status-pending'"
+                      >
+                        <span class="status-dot"></span>
+                        {{ ssl.paused ? '已暂停' : ssl.status }}
+                      </span>
+                    </td>
+                    <td class="numeric">
+                      {{ ssl.daysRemaining == null ? '--' : `${ssl.daysRemaining} 天` }}
+                    </td>
+                    <td>
+                      <div>到期：{{ ssl.expiresAt ? formatTime(ssl.expiresAt) : '--' }}</div>
+                      <div class="target-url">
+                        {{ ssl.paused ? '维护暂停中' : (ssl.error || ssl.issuer || '--') }}
+                      </div>
+                    </td>
+                    <td>
+                      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                        <button
+                          class="text-button"
+                          :disabled="busyIds.includes(ssl.id) || ssl.paused"
+                          @click="checkSslMonitor(ssl)"
+                        >
+                          {{ busyIds.includes(ssl.id) ? '检查中…' : '检查' }}
+                        </button>
+                        <button
+                          class="text-button"
+                          :disabled="busyIds.includes(ssl.id)"
+                          @click="toggleSslMonitor(ssl)"
+                        >
+                          {{ ssl.paused ? '启用' : '暂停' }}
+                        </button>
+                        <button
+                          class="text-button"
+                          style="color:#d45b5b"
+                          @click="deleteSslMonitor(ssl)"
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr v-if="!sslMonitors.length">
+                    <td colspan="5" style="text-align:center;color:#9ba5b4;padding:30px">
+                      当前工作区暂无 SSL 证书监测域名，点击右上角“添加 SSL 域名”开始
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </template>
+
+        <!-- 异常记录视图 -->
+        <template v-else-if="activeNav === '异常记录'">
+          <article class="panel monitor-panel">
+            <div class="panel-header">
+              <div>
+                <h2>告警事件明细与智能诊断</h2>
+                <p>当前工作区 · {{ currentWorkspace.name }}（最新 50 条）</p>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <button class="text-button" @click="alertFilter = 'all'">
+                  全部 ({{ alerts.length }})
+                </button>
+                <button class="text-button" @click="alertFilter = 'down'">
+                  仅异常 ({{ alerts.filter(a => a.eventType === 'down').length }})
+                </button>
+                <button class="text-button" @click="alertFilter = 'recovery'">
+                  仅恢复 ({{ alerts.filter(a => a.eventType === 'recovery').length }})
+                </button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>事件类型</th>
+                    <th>监测目标</th>
+                    <th>说明 / 智能排查提示</th>
+                    <th>邮件状态</th>
+                    <th>触发时间</th>
+                    <th>恢复时间</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  <tr v-for="alert in filteredAlerts" :key="alert.id">
+                    <td>
+                      <span
+                        class="status-pill"
+                        :class="alert.eventType === 'recovery' ? 'status-ok' : 'status-pending'"
+                      >
+                        <span class="status-dot"></span>
+                        {{ alert.eventType === 'recovery' ? '恢复正常' : '服务异常' }}
+                      </span>
+                    </td>
+
+                    <td>
+                      <div class="target-name">{{ alert.monitorName }}</div>
+                      <div class="target-url">{{ alert.monitorUrl }}</div>
+                    </td>
+
+                    <td>
+                      <div>{{ alert.message }}</div>
+                      <div class="target-url" style="color:#4a5568;margin-top:4px">
+                        {{ diagnoseIssue(alert.error, alert.statusCode, alert.eventType) }}
+                      </div>
+                      <div v-if="alert.emailError" class="target-url" style="color:#d45b5b">
+                        邮件错误：{{ alert.emailError }}
+                      </div>
+                    </td>
+
+                    <td>
+                      {{ formatEmailStatus(alert.emailStatus) }}
+                    </td>
+
+                    <td>{{ formatTime(alert.createdAt) }}</td>
+                    <td>{{ alert.resolvedAt ? formatTime(alert.resolvedAt) : '未恢复' }}</td>
+                  </tr>
+
+                  <tr v-if="!filteredAlerts.length">
+                    <td colspan="6" style="text-align:center;color:#9ba5b4;padding:30px">
+                      当前工作区暂无符合条件的告警记录
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </template>
+
+        <!-- 网站监测视图 -->
+        <template v-else-if="activeNav === '网站监测'">
+          <article class="panel monitor-panel">
+            <div class="panel-header">
+              <div>
+                <h2>全部监测目标</h2>
+                <p>当前工作区共 {{ monitors.length }} 个已登记目标（上限 20 个）</p>
+              </div>
+              <button class="text-button" @click="activeNav = '总览'">
+                ← 返回总览
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>监测目标与策略</th>
+                    <th>状态</th>
+                    <th>响应时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  <tr v-for="item in monitors" :key="item.id">
+                    <td>
+                      <div class="target-name">{{ item.name }}</div>
+                      <div class="target-url">
+                        {{ item.url }} · 超时 {{ item.timeoutSec }}s · 自动重试：{{ item.autoRetry ? '开' : '关' }}
+                      </div>
+                    </td>
+
+                    <td>
+                      <span
+                        class="status-pill"
+                        :class="!item.paused && item.status === '正常' ? 'status-ok' : 'status-pending'"
+                      >
+                        <span class="status-dot"></span>
+                        {{ item.status }}
+                      </span>
+                    </td>
+
+                    <td class="numeric">{{ item.latency }}</td>
+
+                    <td>
+                      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                        <button
+                          class="text-button"
+                          :disabled="busyIds.includes(item.id) || item.paused"
+                          @click="checkMonitor(item)"
+                        >
+                          {{ busyIds.includes(item.id) ? '检测中…' : '检测' }}
+                        </button>
+                        <button
+                          class="text-button"
+                          :disabled="busyIds.includes(item.id)"
+                          @click="toggleMonitor(item)"
+                        >
+                          {{ item.paused ? '启用' : '暂停' }}
+                        </button>
+                        <button class="text-button" @click="openHistory(item)">
+                          历史
+                        </button>
+                        <button
+                          class="text-button"
+                          style="color:#d45b5b"
+                          @click="deleteMonitor(item)"
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+
+                  <tr v-if="!monitors.length">
+                    <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
+                      {{ loading ? '正在读取数据库…' : '当前工作区暂无监测目标，请点击右上角添加' }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </template>
+
+        <!-- 系统设置视图 -->
+        <template v-else-if="activeNav === '系统设置'">
+          <article class="panel monitor-panel" style="margin-bottom:20px">
+            <div class="panel-header">
+              <div>
+                <h2>工作区隔离与公开状态页</h2>
+                <p>当前工作区：{{ currentWorkspace.name }}</p>
+              </div>
+              <button class="primary-button" @click="copyPublicLink">
+                复制公开状态页链接
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <tbody>
+                  <tr>
+                    <td><strong>当前工作区名称</strong></td>
+                    <td>{{ currentWorkspace.name }}（ID: {{ currentWorkspace.id }}）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>对外公开状态页链接</strong></td>
+                    <td>
+                      <a :href="publicShareUrl" target="_blank" rel="noopener">{{ publicShareUrl }}</a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><strong>超时与自动重试策略</strong></td>
+                    <td>支持 3~15 秒自定义超时；默认开启失败自动二次确认，减少临时网络抖动误报</td>
+                  </tr>
+                  <tr>
+                    <td><strong>免费额度与清理策略</strong></td>
+                    <td>每工作区上限 20 个站点；支持暂停/启用；每次巡检自动清理 7 天前历史明细；手动检测 15 秒冷却防刷</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="panel monitor-panel" style="margin-bottom:20px">
+            <div class="panel-header">
+              <div>
+                <h2>普罗大众应用场景与需求应对</h2>
+                <p>帮助普通创作者、小微业务与活动项目减少盯屏与排查烦恼</p>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>典型用户 / 场景</th>
+                    <th>核心需求与烦恼</th>
+                    <th>WebGuard 智能辅助应对</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="scene in useCases" :key="scene.role">
+                    <td><strong>{{ scene.role }}</strong></td>
+                    <td>{{ scene.pain }}</td>
+                    <td>{{ scene.solution }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="panel monitor-panel">
+            <div class="panel-header">
+              <div>
+                <h2>零成本云原生架构说明</h2>
+                <p>纯免费层 Serverless 方案，无需本地服务器或付费域名</p>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <tbody>
+                  <tr>
+                    <td><strong>边缘计算与定时巡检</strong></td>
+                    <td>Cloudflare Workers + Cron Triggers（每 5 分钟自动巡检启用中的网站、API 与 SSL 证书）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>关系型数据存储</strong></td>
+                    <td>Cloudflare D1（存储工作区、网站/API/SSL 监测、历史明细与告警事件，自动清理 7 天前明细）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>前端托管与公开看板</strong></td>
+                    <td>Cloudflare Pages + Vue 3（支持多工作区切换/口令隔离与只读公开状态页分享）</td>
+                  </tr>
+                  <tr>
+                    <td><strong>状态跃迁邮件通知</strong></td>
+                    <td>Resend 免费层（仅在异常触发或恢复正常时通知，避免日常无意义邮件打扰）</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </template>
+
+        <!-- 默认总览视图 -->
+        <template v-else>
+          <section class="stats-grid">
+            <article class="stat-card">
+              <div class="stat-top">
+                <span>监测目标</span>
+                <span class="stat-icon blue">◎</span>
+              </div>
+              <div class="stat-number">{{ monitors.length }}</div>
+              <div class="stat-foot">当前工作区登记的网站目标</div>
+            </article>
+
+            <article class="stat-card">
+              <div class="stat-top">
+                <span>运行正常</span>
+                <span class="stat-icon green">✓</span>
+              </div>
+              <div class="stat-number">{{ onlineCount }}</div>
+              <div class="stat-foot">启用且最近检测正常的网站</div>
+            </article>
+
+            <article class="stat-card">
+              <div class="stat-top">
+                <span>平均响应时间</span>
+                <span class="stat-icon purple">◷</span>
+              </div>
+              <div class="stat-number">
+                {{ averageLatency }}<span v-if="averageLatency !== '--'" class="unit">ms</span>
+              </div>
+              <div class="stat-foot">基于启用站点最近一次检测</div>
+            </article>
+
+            <article class="stat-card">
+              <div class="stat-top">
+                <span>未恢复异常</span>
+                <span class="stat-icon orange">!</span>
+              </div>
+              <div class="stat-number">{{ openIncidentCount }}</div>
+              <div class="stat-foot">当前仍处于异常状态的事件</div>
+            </article>
+          </section>
+
+          <section class="content-grid">
+            <article class="panel monitor-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>网站监测目标</h2>
+                  <p>所属工作区：{{ currentWorkspace.name }}</p>
+                </div>
+                <button class="text-button" @click="activeNav = '网站监测'">
+                  查看全部 →
+                </button>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>监测目标</th>
+                      <th>状态</th>
+                      <th>响应时间</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+
+                  <tbody>
+                    <tr v-for="item in monitors" :key="item.id">
+                      <td>
+                        <div class="target-name">{{ item.name }}</div>
+                        <div class="target-url">
+                          {{ item.url }} · {{ item.timeoutSec }}s · {{ item.autoRetry ? '自动重试' : '单次检测' }}
+                        </div>
+                      </td>
+
+                      <td>
+                        <span
+                          class="status-pill"
+                          :class="!item.paused && item.status === '正常' ? 'status-ok' : 'status-pending'"
+                        >
+                          <span class="status-dot"></span>
+                          {{ item.status }}
+                        </span>
+                      </td>
+
+                      <td class="numeric">{{ item.latency }}</td>
+
+                      <td>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                          <button
+                            class="text-button"
+                            :disabled="busyIds.includes(item.id) || item.paused"
+                            @click="checkMonitor(item)"
+                          >
+                            {{ busyIds.includes(item.id) ? '检测中…' : '检测' }}
+                          </button>
+                          <button
+                            class="text-button"
+                            :disabled="busyIds.includes(item.id)"
+                            @click="toggleMonitor(item)"
+                          >
+                            {{ item.paused ? '启用' : '暂停' }}
+                          </button>
+                          <button class="text-button" @click="openHistory(item)">
+                            历史
+                          </button>
+                          <button
+                            class="text-button"
+                            style="color:#d45b5b"
+                            @click="deleteMonitor(item)"
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+
+                    <tr v-if="!monitors.length">
+                      <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
+                        {{ loading ? '正在读取数据库…' : '当前工作区暂无监测目标，请点击右上角添加' }}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="panel-note">
+                <span>ⓘ</span>
+                {{ smartAdviceSummary }}
+              </div>
+            </article>
+
+            <article class="panel event-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>近期事件</h2>
+                  <p>根据当前工作区告警与检测生成</p>
+                </div>
+                <span class="event-total">{{ events.length }} 条</span>
+              </div>
+
+              <div class="event-list">
+                <div v-for="(event, index) in events" :key="index" class="event-item">
+                  <div class="event-marker" :class="event.type">
+                    {{ event.type === 'success' ? '✓' : '!' }}
+                  </div>
+                  <div class="event-body">
+                    <strong>{{ event.title }}</strong>
+                    <span>{{ event.detail }}</span>
+                    <time>{{ event.time }}</time>
+                  </div>
+                </div>
+
+                <div v-if="!events.length" style="color:#9ba5b4;font-size:11px;padding:15px 0">
+                  暂无检测事件
+                </div>
+              </div>
+            </article>
+          </section>
+
+          <section class="bottom-grid">
+            <article class="panel performance-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>智能体检与简报助手</h2>
+                  <p>自动提炼当前工作区状态，减少人工汇总烦恼</p>
+                </div>
+                <button class="text-button" @click="copySmartReport">复制简报</button>
+              </div>
+
+              <div class="ssl-empty">
+                <div class="ssl-shield">↗</div>
+                <strong>{{ smartAdviceSummary }}</strong>
+                <span>
+                  最慢站点：{{ slowestMonitor ? `${slowestMonitor.name}（${slowestMonitor.latencyMs} ms）` : '暂无数据' }}
+                </span>
+              </div>
+            </article>
+
+            <article class="panel ssl-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>API 与 SSL 监测概览</h2>
+                  <p>已接入接口与证书监测模块</p>
+                </div>
+                <button class="text-button" @click="activeNav = 'SSL 证书'">查看证书 →</button>
+              </div>
+
+              <div class="ssl-empty">
+                <div class="ssl-shield">◇</div>
+                <strong>API {{ apiMonitors.length }} 个 · SSL {{ sslMonitors.length }} 个</strong>
+                <span>
+                  支持超时配置、失败自动重试、暂停/启用与证书到期检查。
+                </span>
+              </div>
+            </article>
+          </section>
+        </template>
+
+        <footer class="page-footer">
+          <span>© 2026 WebGuard. All rights reserved.</span>
+          <span>轻量级网站监测与智能运维平台</span>
+        </footer>
+      </div>
+    </main>
+
+    <!-- 新建工作区弹窗 -->
+    <div v-if="showWorkspaceModal" class="modal-overlay" @click.self="showWorkspaceModal = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2>新建独立工作区</h2>
+            <p>创建隔离的监控分组与专属公开状态页</p>
+          </div>
+          <button class="close-button" @click="showWorkspaceModal = false">×</button>
+        </div>
+
+        <form @submit.prevent="createNewWorkspace">
+          <label for="ws-name">工作区名称</label>
+          <input
+            id="ws-name"
+            v-model="newWsName"
+            placeholder="例如：比赛演示组 / 客户项目 A"
+            required
+          />
+
+          <label for="ws-key">访问口令（可选，留空则无需口令）</label>
+          <input
+            id="ws-key"
+            v-model="newWsKey"
+            placeholder="设置后切换该工作区需输入此口令"
+          />
+
+          <label for="ws-slug">公开状态页短链接标识（可选，英文字母或数字）</label>
+          <input
+            id="ws-slug"
+            v-model="newWsSlug"
+            placeholder="例如：demo-team"
+          />
+
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" @click="showWorkspaceModal = false">
+              取消
+            </button>
+            <button type="submit" class="primary-button" :disabled="loading">
+              {{ loading ? '创建中…' : '创建工作区' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 添加网站监测弹窗 -->
+    <div v-if="showAddModal" class="modal-overlay" @click.self="showAddModal = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2>添加监测目标</h2>
+            <p>将添加到当前工作区：{{ currentWorkspace.name }}</p>
+          </div>
+          <button class="close-button" @click="showAddModal = false">×</button>
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+          <button
+            v-for="preset in demoPresets"
+            :key="preset.url"
+            type="button"
+            class="text-button"
+            @click="applyPreset(preset)"
+          >
+            + 填入 {{ preset.name }}
+          </button>
+        </div>
+
+        <form @submit.prevent="addMonitor">
+          <label for="monitor-name">网站名称</label>
+          <input
+            id="monitor-name"
+            v-model="newName"
+            placeholder="例如：公司官方网站"
+            required
+          />
+
+          <label for="monitor-url">网站 URL</label>
+          <input
+            id="monitor-url"
+            v-model="newUrl"
+            placeholder="https://example.com"
+            required
+          />
+
+          <label for="monitor-timeout">检测超时时间（3~15 秒，默认 8 秒）</label>
+          <input
+            id="monitor-timeout"
+            v-model="newTimeoutSec"
+            type="number"
+            min="3"
+            max="15"
+            required
+          />
+
+          <label style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer">
+            <input v-model="newAutoRetry" type="checkbox" style="width:auto;margin:0" />
+            <span>首次失败时自动重连确认一次（减少临时网络抖动误报）</span>
+          </label>
+
+          <p class="form-hint">
+            添加后将保存到当前工作区，并自动执行首次网络检测。
+          </p>
+
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" @click="showAddModal = false">
+              取消
+            </button>
+            <button type="submit" class="primary-button" :disabled="loading">
+              {{ loading ? '处理中…' : '添加并检测' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 添加 API 监测弹窗 -->
+    <div v-if="showAddApiModal" class="modal-overlay" @click.self="showAddApiModal = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2>添加 API 监测</h2>
+            <p>校验接口状态码、超时与关键字</p>
+          </div>
+          <button class="close-button" @click="showAddApiModal = false">×</button>
+        </div>
+
+        <form @submit.prevent="addApiMonitor">
+          <label for="api-name">接口名称</label>
+          <input
+            id="api-name"
+            v-model="apiName"
+            placeholder="例如：WebGuard 健康检查接口"
+            required
+          />
+
+          <label for="api-url">接口 URL</label>
+          <input
+            id="api-url"
+            v-model="apiUrl"
+            placeholder="https://webguard-api.nanjiang958.workers.dev/api/health"
+            required
+          />
+
+          <label for="api-method">请求方式</label>
+          <select id="api-method" v-model="apiMethod">
+            <option value="GET">GET</option>
+            <option value="POST">POST</option>
+            <option value="HEAD">HEAD</option>
+          </select>
+
+          <label for="api-status">期望 HTTP 状态码</label>
+          <input
+            id="api-status"
+            v-model="apiExpectedStatus"
+            type="number"
+            min="100"
+            max="599"
+            required
+          />
+
+          <label for="api-keyword">响应关键字校验（可选）</label>
+          <input
+            id="api-keyword"
+            v-model="apiKeyword"
+            placeholder="例如：running"
+          />
+
+          <label for="api-timeout">检测超时时间（3~15 秒，默认 8 秒）</label>
+          <input
+            id="api-timeout"
+            v-model="apiTimeoutSec"
+            type="number"
+            min="3"
+            max="15"
+            required
+          />
+
+          <label style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer">
+            <input v-model="apiAutoRetry" type="checkbox" style="width:auto;margin:0" />
+            <span>首次失败时自动重连确认一次</span>
+          </label>
+
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" @click="showAddApiModal = false">
+              取消
+            </button>
+            <button type="submit" class="primary-button" :disabled="loading">
+              {{ loading ? '保存中…' : '保存并检测' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 添加 SSL 证书监测弹窗 -->
+    <div v-if="showAddSslModal" class="modal-overlay" @click.self="showAddSslModal = false">
+      <div class="modal">
+        <div class="modal-header">
+          <div>
+            <h2>添加 SSL 证书监测</h2>
+            <p>检查 HTTPS 连通性与证书有效期剩余天数</p>
+          </div>
+          <button class="close-button" @click="showAddSslModal = false">×</button>
+        </div>
+
+        <form @submit.prevent="addSslMonitor">
+          <label for="ssl-name">监测名称</label>
+          <input
+            id="ssl-name"
+            v-model="sslName"
+            placeholder="例如：主站域名证书"
+            required
+          />
+
+          <label for="ssl-domain">域名</label>
+          <input
+            id="ssl-domain"
+            v-model="sslDomain"
+            placeholder="例如：webguard-9rb.pages.dev"
+            required
+          />
+
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" @click="showAddSslModal = false">
+              取消
+            </button>
+            <button type="submit" class="primary-button" :disabled="loading">
+              {{ loading ? '检查中…' : '添加并检查' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 检测历史记录弹窗 -->
+    <div
+      v-if="showHistoryModal"
+      class="modal-overlay"
+      @click.self="showHistoryModal = false"
+    >
+      <div class="modal" style="width:min(100%,820px);max-height:85vh;overflow:auto">
+        <div class="modal-header">
+          <div>
+            <h2>检测历史记录与智能解读</h2>
+            <p>{{ selectedMonitor?.name }} · {{ selectedMonitor?.url }}</p>
+          </div>
+          <button class="close-button" @click="showHistoryModal = false">×</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>检测时间</th>
+                <th>检测结果</th>
+                <th>HTTP 状态码</th>
+                <th>响应时间</th>
+                <th>错误信息 / 智能解读</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="record in historyRecords" :key="record.id">
+                <td>{{ formatTime(record.checkedAt) }}</td>
+                <td>
+                  <span
+                    class="status-pill"
+                    :class="record.available ? 'status-ok' : 'status-pending'"
+                  >
+                    {{ record.available ? '正常' : '异常' }}
+                  </span>
+                </td>
+                <td>{{ record.statusCode ?? '--' }}</td>
+                <td>{{ record.latencyMs == null ? '--' : `${record.latencyMs} ms` }}</td>
+                <td>
+                  <div>{{ record.error || '--' }}</div>
+                  <div v-if="!record.available" class="target-url" style="color:#4a5568;margin-top:3px">
+                    {{ diagnoseIssue(record.error, record.statusCode, 'down') }}
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!historyRecords.length">
+                <td colspan="5" style="text-align:center;color:#9ba5b4;padding:25px">
+                  暂无历史记录
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="modal-actions" style="margin-top:20px">
+          <button class="secondary-button" @click="showHistoryModal = false">
+            关闭
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
