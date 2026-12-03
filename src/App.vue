@@ -15,6 +15,7 @@ const newUrl = ref('')
 const newName = ref('')
 const newTimeoutSec = ref(8)
 const newAutoRetry = ref(true)
+const newFailureThreshold = ref(1)
 
 const newWsName = ref('')
 const newWsKey = ref('')
@@ -34,7 +35,11 @@ const sslDomain = ref('')
 const demoPresets = [
   { name: 'Cloudflare 官网', url: 'https://www.cloudflare.com' },
   { name: 'GitHub', url: 'https://github.com' },
-  { name: 'Bing 必应', url: 'https://www.bing.com' }
+  { name: 'Bing 必应', url: 'https://www.bing.com' },
+  { name: 'Wikipedia 英文主站', url: 'https://en.wikipedia.org' },
+  { name: 'MDN Web Docs', url: 'https://developer.mozilla.org' },
+  { name: 'Cloudflare 1.1.1.1 官网', url: 'https://one.one.one.one' },
+  { name: 'WebGuard 公开状态页', url: 'https://webguard-9rb.pages.dev/?status=default' }
 ]
 
 const useCases = [
@@ -46,7 +51,7 @@ const useCases = [
   {
     role: '副业店主 / 活动策划',
     pain: '推广期或活动页访问卡顿、报错，直接影响转化与口碑。',
-    solution: '独立工作区 + 公开状态页链接，支持按站点调整超时容忍度。'
+    solution: '独立工作区 + 公开状态页链接，支持按站点调整超时与连续失败阈值。'
   },
   {
     role: '非技术运营 / 比赛演示',
@@ -68,6 +73,7 @@ const apiMonitors = ref([])
 const sslMonitors = ref([])
 const alerts = ref([])
 const historyRecords = ref([])
+const historySuccessRate = ref('--')
 const selectedMonitor = ref(null)
 const busyIds = ref([])
 
@@ -222,11 +228,14 @@ function formatMonitor(item) {
   const paused = Boolean(item.paused)
   const timeoutSec = Math.round((Number(item.timeoutMs) || 8000) / 1000)
   const autoRetry = item.autoRetry === undefined ? true : Boolean(item.autoRetry)
+  const failureThreshold = Math.min(Math.max(Number(item.failureThreshold) || 1, 1), 5)
   return {
     ...item,
     paused,
     timeoutSec,
     autoRetry,
+    failureThreshold,
+    recentSuccessRate: item.recentSuccessRate || '--',
     status: paused ? '已暂停' : (
       item.status === '正常' ? '正常' :
       item.status === '异常' ? '异常' : '待检测'
@@ -477,6 +486,7 @@ async function addMonitor() {
   }
 
   const timeoutMs = Math.min(Math.max(Number(newTimeoutSec.value) || 8, 3), 15) * 1000
+  const failureThreshold = Math.min(Math.max(Number(newFailureThreshold.value) || 1, 1), 5)
 
   loading.value = true
   try {
@@ -486,7 +496,8 @@ async function addMonitor() {
         name,
         url,
         timeoutMs,
-        autoRetry: Boolean(newAutoRetry.value)
+        autoRetry: Boolean(newAutoRetry.value),
+        failureThreshold
       })
     })
     const monitor = created.monitor
@@ -496,6 +507,7 @@ async function addMonitor() {
     newUrl.value = ''
     newTimeoutSec.value = 8
     newAutoRetry.value = true
+    newFailureThreshold.value = 1
     await Promise.all([loadMonitors(), loadAlerts()])
     await checkMonitor(monitor, false)
   } catch (error) {
@@ -744,11 +756,13 @@ async function deleteSslMonitor(item) {
 async function loadHistory(item) {
   selectedMonitor.value = item
   historyRecords.value = []
+  historySuccessRate.value = '--'
   try {
     const data = await apiRequest(
       `/api/monitors/${encodeURIComponent(item.id)}/history?limit=50`
     )
     historyRecords.value = data.records || []
+    historySuccessRate.value = data.recentSuccessRate || '--'
   } catch (error) {
     notice.value = `读取历史记录失败：${error.message}`
   }
@@ -1047,7 +1061,7 @@ onMounted(async () => {
             <span>Cloudflare D1 · 数据隔离已启用</span>
           </div>
         </div>
-        <div class="sidebar-footer">WebGuard · Version 2.5</div>
+        <div class="sidebar-footer">WebGuard · Version 2.6</div>
       </div>
     </aside>
 
@@ -1101,14 +1115,14 @@ onMounted(async () => {
                 activeNav === '异常记录'
                   ? '查看当前工作区网站宕机、恢复事件、通俗故障提示以及邮件告警状态。'
                   : activeNav === '网站监测'
-                    ? '集中管理当前工作区监测站点，支持自定义超时、失败自动重试、暂停/启用、手动检测与删除。'
+                    ? '集中管理当前工作区监测站点，支持自定义超时、自动重试、连续失败阈值、暂停/启用与成功率统计。'
                     : activeNav === 'API 监测'
                       ? '支持状态码与关键字校验、超时设置、失败自动重试与定时自动巡检。'
                       : activeNav === 'SSL 证书'
                         ? '自动检测 HTTPS 连通性与证书剩余有效期，支持暂停/启用与到期提醒。'
                         : activeNav === '系统设置'
                           ? '查看工作区隔离信息、公开状态页地址、大众应用场景与零成本架构说明。'
-                          : '集中查看当前工作区网站运行状态，搭配自动重试与智能简报减少盯屏烦恼。'
+                          : '集中查看当前工作区网站运行状态，搭配自动重试、失败阈值与智能简报减少盯屏烦恼。'
               }}
             </p>
           </div>
@@ -1423,6 +1437,7 @@ onMounted(async () => {
                   <tr>
                     <th>监测目标与策略</th>
                     <th>状态</th>
+                    <th>近期成功率</th>
                     <th>响应时间</th>
                     <th>操作</th>
                   </tr>
@@ -1433,7 +1448,7 @@ onMounted(async () => {
                     <td>
                       <div class="target-name">{{ item.name }}</div>
                       <div class="target-url">
-                        {{ item.url }} · 超时 {{ item.timeoutSec }}s · 自动重试：{{ item.autoRetry ? '开' : '关' }}
+                        {{ item.url }} · 超时 {{ item.timeoutSec }}s · 重试：{{ item.autoRetry ? '开' : '关' }} · 阈值 {{ item.failureThreshold }} 次
                       </div>
                     </td>
 
@@ -1447,6 +1462,7 @@ onMounted(async () => {
                       </span>
                     </td>
 
+                    <td class="numeric">{{ item.recentSuccessRate }}</td>
                     <td class="numeric">{{ item.latency }}</td>
 
                     <td>
@@ -1480,7 +1496,7 @@ onMounted(async () => {
                   </tr>
 
                   <tr v-if="!monitors.length">
-                    <td colspan="4" style="text-align:center;color:#9ba5b4;padding:30px">
+                    <td colspan="5" style="text-align:center;color:#9ba5b4;padding:30px">
                       {{ loading ? '正在读取数据库…' : '当前工作区暂无监测目标，请点击右上角添加' }}
                     </td>
                   </tr>
@@ -1517,8 +1533,8 @@ onMounted(async () => {
                     </td>
                   </tr>
                   <tr>
-                    <td><strong>超时与自动重试策略</strong></td>
-                    <td>支持 3~15 秒自定义超时；默认开启失败自动二次确认，减少临时网络抖动误报</td>
+                    <td><strong>超时、自动重试与失败阈值</strong></td>
+                    <td>支持 3~15 秒自定义超时、首次失败自动重连确认，以及 1~5 次连续失败告警阈值</td>
                   </tr>
                   <tr>
                     <td><strong>免费额度与清理策略</strong></td>
@@ -1650,7 +1666,7 @@ onMounted(async () => {
                     <tr>
                       <th>监测目标</th>
                       <th>状态</th>
-                      <th>响应时间</th>
+                      <th>成功率 / 延迟</th>
                       <th>操作</th>
                     </tr>
                   </thead>
@@ -1660,7 +1676,7 @@ onMounted(async () => {
                       <td>
                         <div class="target-name">{{ item.name }}</div>
                         <div class="target-url">
-                          {{ item.url }} · {{ item.timeoutSec }}s · {{ item.autoRetry ? '自动重试' : '单次检测' }}
+                          {{ item.url }} · {{ item.timeoutSec }}s · 阈值 {{ item.failureThreshold }} 次
                         </div>
                       </td>
 
@@ -1674,7 +1690,7 @@ onMounted(async () => {
                         </span>
                       </td>
 
-                      <td class="numeric">{{ item.latency }}</td>
+                      <td class="numeric">{{ item.recentSuccessRate }} · {{ item.latency }}</td>
 
                       <td>
                         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -1781,7 +1797,7 @@ onMounted(async () => {
                 <div class="ssl-shield">◇</div>
                 <strong>API {{ apiMonitors.length }} 个 · SSL {{ sslMonitors.length }} 个</strong>
                 <span>
-                  支持超时配置、失败自动重试、暂停/启用与证书到期检查。
+                  支持超时配置、失败自动重试、失败阈值、暂停/启用与证书到期检查。
                 </span>
               </div>
             </article>
@@ -1890,6 +1906,15 @@ onMounted(async () => {
             max="15"
             required
           />
+
+          <label for="monitor-threshold">连续失败几次才判定异常（1~5 次，默认 1）</label>
+          <select id="monitor-threshold" v-model="newFailureThreshold">
+            <option :value="1">1 次（立即告警）</option>
+            <option :value="2">2 次连续失败</option>
+            <option :value="3">3 次连续失败</option>
+            <option :value="4">4 次连续失败</option>
+            <option :value="5">5 次连续失败</option>
+          </select>
 
           <label style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer">
             <input v-model="newAutoRetry" type="checkbox" style="width:auto;margin:0" />
@@ -2041,7 +2066,7 @@ onMounted(async () => {
         <div class="modal-header">
           <div>
             <h2>检测历史记录与智能解读</h2>
-            <p>{{ selectedMonitor?.name }} · {{ selectedMonitor?.url }}</p>
+            <p>{{ selectedMonitor?.name }} · {{ selectedMonitor?.url }} · 近期成功率：{{ historySuccessRate }}</p>
           </div>
           <button class="close-button" @click="showHistoryModal = false">×</button>
         </div>
