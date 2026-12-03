@@ -204,6 +204,23 @@ const events = computed(() => {
     }))
 })
 
+function normalizeWebsiteUrl(rawInput) {
+  let cleaned = String(rawInput || '').trim()
+  if (!cleaned) return { error: '请输入网址，例如 https://en.wikipedia.org' }
+  if (!/^https?:\/\//i.test(cleaned)) {
+    cleaned = `https://${cleaned}`
+  }
+  try {
+    const parsed = new URL(cleaned)
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      return { error: '仅支持 HTTP 或 HTTPS 网址' }
+    }
+    return { url: parsed.href }
+  } catch {
+    return { error: '网址格式无效，请检查是否包含非法字符或空格' }
+  }
+}
+
 function diagnoseIssue(errorText = '', statusCode = null, eventType = 'down') {
   if (eventType === 'recovery') {
     return '智能提示：服务已恢复正常响应，当前无需额外处理。'
@@ -466,25 +483,18 @@ async function loadAlerts(showMessage = false) {
 
 async function addMonitor() {
   const name = newName.value.trim()
-  let url = newUrl.value.trim()
-
-  if (!name || !url) {
-    notice.value = '请填写网站名称和网址'
+  if (!name) {
+    notice.value = '请填写网站名称'
     return
   }
 
-  try {
-    const parsed = new URL(url)
-    if (!['http:', 'https:'].includes(parsed.protocol)) {
-      notice.value = '网址必须使用 HTTP 或 HTTPS'
-      return
-    }
-    url = parsed.href
-  } catch {
-    notice.value = '请输入有效网址，例如 https://example.com'
+  const norm = normalizeWebsiteUrl(newUrl.value)
+  if (norm.error) {
+    notice.value = norm.error
     return
   }
 
+  const url = norm.url
   const timeoutMs = Math.min(Math.max(Number(newTimeoutSec.value) || 8, 3), 15) * 1000
   const failureThreshold = Math.min(Math.max(Number(newFailureThreshold.value) || 1, 1), 5)
 
@@ -586,12 +596,13 @@ async function deleteMonitor(item) {
 
 async function addApiMonitor() {
   const name = apiName.value.trim()
-  const url = apiUrl.value.trim()
-  if (!name || !url) {
-    notice.value = '请填写 API 名称和接口地址'
+  const norm = normalizeWebsiteUrl(apiUrl.value)
+  if (!name || norm.error) {
+    notice.value = !name ? '请填写 API 名称' : norm.error
     return
   }
 
+  const url = norm.url
   const timeoutMs = Math.min(Math.max(Number(apiTimeoutSec.value) || 8, 3), 15) * 1000
 
   loading.value = true
@@ -1061,7 +1072,7 @@ onMounted(async () => {
             <span>Cloudflare D1 · 数据隔离已启用</span>
           </div>
         </div>
-        <div class="sidebar-footer">WebGuard · Version 2.6</div>
+        <div class="sidebar-footer">WebGuard · Version 2.7</div>
       </div>
     </aside>
 
@@ -1812,14 +1823,14 @@ onMounted(async () => {
     </main>
 
     <!-- 新建工作区弹窗 -->
-    <div v-if="showWorkspaceModal" class="modal-overlay" @click.self="showWorkspaceModal = false">
-      <div class="modal">
+    <div v-if="showWorkspaceModal" class="modal-overlay">
+      <div class="modal" @click.stop>
         <div class="modal-header">
           <div>
             <h2>新建独立工作区</h2>
             <p>创建隔离的监控分组与专属公开状态页</p>
           </div>
-          <button class="close-button" @click="showWorkspaceModal = false">×</button>
+          <button type="button" class="close-button" @click="showWorkspaceModal = false">×</button>
         </div>
 
         <form @submit.prevent="createNewWorkspace">
@@ -1858,14 +1869,14 @@ onMounted(async () => {
     </div>
 
     <!-- 添加网站监测弹窗 -->
-    <div v-if="showAddModal" class="modal-overlay" @click.self="showAddModal = false">
-      <div class="modal">
+    <div v-if="showAddModal" class="modal-overlay">
+      <div class="modal" @click.stop>
         <div class="modal-header">
           <div>
             <h2>添加监测目标</h2>
             <p>将添加到当前工作区：{{ currentWorkspace.name }}</p>
           </div>
-          <button class="close-button" @click="showAddModal = false">×</button>
+          <button type="button" class="close-button" @click="showAddModal = false">×</button>
         </div>
 
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
@@ -1885,15 +1896,15 @@ onMounted(async () => {
           <input
             id="monitor-name"
             v-model="newName"
-            placeholder="例如：公司官方网站"
+            placeholder="例如：Wikipedia 英文主站"
             required
           />
 
-          <label for="monitor-url">网站 URL</label>
+          <label for="monitor-url">网站 URL（支持直接粘贴网址或域名）</label>
           <input
             id="monitor-url"
             v-model="newUrl"
-            placeholder="https://example.com"
+            placeholder="https://en.wikipedia.org"
             required
           />
 
@@ -1938,14 +1949,14 @@ onMounted(async () => {
     </div>
 
     <!-- 添加 API 监测弹窗 -->
-    <div v-if="showAddApiModal" class="modal-overlay" @click.self="showAddApiModal = false">
-      <div class="modal">
+    <div v-if="showAddApiModal" class="modal-overlay">
+      <div class="modal" @click.stop>
         <div class="modal-header">
           <div>
             <h2>添加 API 监测</h2>
             <p>校验接口状态码、超时与关键字</p>
           </div>
-          <button class="close-button" @click="showAddApiModal = false">×</button>
+          <button type="button" class="close-button" @click="showAddApiModal = false">×</button>
         </div>
 
         <form @submit.prevent="addApiMonitor">
@@ -2017,14 +2028,14 @@ onMounted(async () => {
     </div>
 
     <!-- 添加 SSL 证书监测弹窗 -->
-    <div v-if="showAddSslModal" class="modal-overlay" @click.self="showAddSslModal = false">
-      <div class="modal">
+    <div v-if="showAddSslModal" class="modal-overlay">
+      <div class="modal" @click.stop>
         <div class="modal-header">
           <div>
             <h2>添加 SSL 证书监测</h2>
             <p>检查 HTTPS 连通性与证书有效期剩余天数</p>
           </div>
-          <button class="close-button" @click="showAddSslModal = false">×</button>
+          <button type="button" class="close-button" @click="showAddSslModal = false">×</button>
         </div>
 
         <form @submit.prevent="addSslMonitor">
@@ -2057,18 +2068,14 @@ onMounted(async () => {
     </div>
 
     <!-- 检测历史记录弹窗 -->
-    <div
-      v-if="showHistoryModal"
-      class="modal-overlay"
-      @click.self="showHistoryModal = false"
-    >
-      <div class="modal" style="width:min(100%,820px);max-height:85vh;overflow:auto">
+    <div v-if="showHistoryModal" class="modal-overlay">
+      <div class="modal" style="width:min(100%,820px);max-height:85vh;overflow:auto" @click.stop>
         <div class="modal-header">
           <div>
             <h2>检测历史记录与智能解读</h2>
             <p>{{ selectedMonitor?.name }} · {{ selectedMonitor?.url }} · 近期成功率：{{ historySuccessRate }}</p>
           </div>
-          <button class="close-button" @click="showHistoryModal = false">×</button>
+          <button type="button" class="close-button" @click="showHistoryModal = false">×</button>
         </div>
 
         <div class="table-wrap">
@@ -2112,7 +2119,7 @@ onMounted(async () => {
         </div>
 
         <div class="modal-actions" style="margin-top:20px">
-          <button class="secondary-button" @click="showHistoryModal = false">
+          <button type="button" class="secondary-button" @click="showHistoryModal = false">
             关闭
           </button>
         </div>
